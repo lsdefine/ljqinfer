@@ -670,7 +670,7 @@ HF/FP64 oracle CPU 131 passed+1skip; CUDA 33 passed+3skip; TP8 five pure/mixed t
 Record idle and full-model sampler acceptance including 8192-token trace
 ```
 
-## 同步至 ed9501e507cf75712e6729b460ac173fdf47839e
+---
 
 ```text
 Implement standard repetition penalty default 1.1 with causal Q8 histories
@@ -728,4 +728,36 @@ Reproduce: python tests/test_glm53_sampling.py; torchrun --standalone --nproc-pe
 
 ```text
 Enable dynamic default sampling with single-turn boundary guard
+```
+
+---
+
+```text
+Add DSV41F-style request-owned soft thinking budget
+
+Validation: 69 tests, 11 live responses, 162 disabled-selector predictions equal to ed9501e. Budgets 16/32/64 yielded 17/32/65 retokenized reasoning tokens. Cross-restart sampled wording differs; throughput unmeasured. See docs/thinking_budget.md.
+```
+
+---
+
+```text
+Default omitted thinking budget to 90 percent of effective output limit
+
+Match DSV41F default policy after applying server output cap; preserve explicit zero/null disable and explicit overrides. Validation: 96 regression tests and 10 live OpenAI/Anthropic requests passed.
+```
+
+---
+
+```text
+Align default output limit and server cap with DSV41F at 16384
+
+Share the service default across constructor, server main and lifespan fallback. Default thinking budget is 14745; retain explicit request overrides and custom caps. 99 tests and 8 live OpenAI/Anthropic requests passed.
+```
+
+---
+
+```text
+Use 80 percent default thinking budget and report length termination
+
+Preserve authoritative engine finish reason across streaming and blocking protocols; semantic EOS remains normal completion. Verified 119 regression tests and six live HTTP requests.
 ```

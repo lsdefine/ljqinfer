@@ -211,7 +211,7 @@ class BatchSession:
             drafts=jd.run([outputs[i][-1] for i in active],use_graph).tolist()
             blocks=[[outputs[i][-1]]+draft for i,draft in zip(active,drafts)]
             logits=self.verify(active,blocks,use_graph)
-            predictions=self.base.selector.select(logits,[sampling[i] for i in active],[len(outputs[i]) for i in active]).tolist()
+            predictions=self.base.selector.select(logits,[sampling[i] for i in active],[len(outputs[i]) for i in active],proposals=blocks).tolist()
             next_active=[]
             for i,block,pred in zip(active,blocks,predictions):
                 e,d=self.slots[i];before=e.length;n=accepted_prefix(block,pred)
@@ -221,6 +221,7 @@ class BatchSession:
                 consumed=min(n,1+len(extension));e.commit(consumed,on_commit=d.append)
                 if e.length!=d.pool.lengths[0]:raise RuntimeError('row target/draft divergence')
                 outputs[i].extend(extension)
+                sampling[i].accept(extension)
                 steps[i].append(dict(start=before,consumed=consumed,accepted_drafts=n-1))
                 if on_tokens:on_tokens(i,extension)
                 if len(outputs[i])<limits[i] and reasons[i]!='eos':next_active.append(i)

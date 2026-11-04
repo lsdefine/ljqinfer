@@ -52,6 +52,7 @@ class Generator:
         """
         engine = self.engine if engine is None else engine
         draft = self.draft if draft is None else draft
+        if sampling is not None:sampling.begin(prompt_ids)
         started = time.perf_counter()
         self.cache.drain()
         drained = time.perf_counter() - started
@@ -75,7 +76,7 @@ class Generator:
                 cache.publish(prompt_ids[:end], result.logits[-1])
                 store_seconds += time.perf_counter() - mark
             logits = cache.last_logits if result is None else result.logits[-1]
-            if sampling is None or sampling.uniforms is None:
+            if sampling is None:
                 anchor = int(logits.argmax().item())
             else:
                 anchor = int(self.selector.select(logits.reshape(1,1,-1), [sampling], [0]).item())
@@ -88,11 +89,12 @@ class Generator:
             cache_store_drain_seconds=drained, model_prefill_seconds=compute_seconds,
             prefill_tokens=len(prompt_ids)-hit, input_tokens=len(prompt_ids),
             strategy_seconds=time.perf_counter()-started)
+        if sampling is not None:sampling.accept([anchor])
         return anchor, metrics
 
     @torch.inference_mode()
     def generate(self,prompt_ids,*,max_new_tokens=64,use_graph=True,eos_token_ids=None,on_tokens=None,
-                 on_prefill=None,should_stop=None,profile=False,temperature=0.,top_p=.95,seed=None):
+                 on_prefill=None,should_stop=None,profile=False,temperature=0.,top_p=.95,seed=None,thinking_budget_tokens=None):
         prompt_ids=list(prompt_ids)
         if not prompt_ids:raise ValueError('empty prompt')
         if max_new_tokens<0:raise ValueError('negative generation length')
@@ -100,7 +102,7 @@ class Generator:
             raise ValueError('prompt+generation+verify scratch exceeds capacity')
         steps=[];output=[]
         if max_new_tokens==0:return Generation([],[],0.,'length')
-        sampling=SamplingRequest(max_new_tokens,self.engine.device,temperature=temperature,top_p=top_p,seed=seed)
+        sampling=SamplingRequest(max_new_tokens,self.engine.device,temperature=temperature,top_p=top_p,seed=seed,thinking_budget_tokens=thinking_budget_tokens)
         if sampling.uniforms is not None:
             self.selector._prepare(1,self.engine.w.lm_head.shape[0]*8)
             self.selector._prepare(8,self.engine.w.lm_head.shape[0]*8)
@@ -129,7 +131,7 @@ class Generator:
             draft_ms=(time.perf_counter()-t)*1000 if profile else None
             block=[anchor]+proposals
             t=time.perf_counter();checked=self.engine.verify(block)
-            predicted=self.selector.select(checked.logits.reshape(1,8,-1),[sampling],[len(output)])[0].tolist()
+            predicted=self.selector.select(checked.logits.reshape(1,8,-1),[sampling],[len(output)],proposals=[block])[0].tolist()
             if profile:torch.cuda.current_stream(self.engine.device).synchronize()
             verify_ms=(time.perf_counter()-t)*1000 if profile else None
             accepted=accepted_prefix(block,predicted)
@@ -145,6 +147,7 @@ class Generator:
             commit_ms=(time.perf_counter()-t)*1000 if profile else None
             assert self.engine.length==self.engine.mtp_kv.lengths[0]==before+consume
             output.extend(extension)
+            sampling.accept(extension)
             steps.append(dict(start=before,consumed=consume,accepted_drafts=accepted-1,
                               draft_ms=draft_ms,verify_ms=verify_ms,commit_ms=commit_ms))
             if on_tokens:on_tokens(extension)

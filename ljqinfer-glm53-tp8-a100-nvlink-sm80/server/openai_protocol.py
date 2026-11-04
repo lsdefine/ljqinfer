@@ -132,7 +132,7 @@ def to_service_request(body: Dict[str, Any]) -> Dict[str, Any]:
     if tool_choice != "none" and "tools" in body:
         request["tools"] = body["tools"]
     for key in ("thinking", "reasoning_effort", "reasoning",
-                "clear_thinking", "enable_thinking", "output_config",
+                "clear_thinking", "enable_thinking", "output_config", "thinking_budget_tokens",
                 "chat_template_kwargs", "temperature", "top_p", "seed"):
         if key in body:
             request[key] = body[key]
@@ -187,8 +187,8 @@ def completion_response(result: GenerationResult, *,
     if tool_calls:
         message["tool_calls"] = tool_calls
     finish_reason = (
+        "length" if result.stop_reason == "max_tokens" else
         "tool_calls" if tool_calls else
-        "length" if max_tokens is not None and result.output_tokens >= max_tokens else
         "stop")
     return {
         "id": result.message_id.replace("msg_", "chatcmpl_", 1),
@@ -284,9 +284,8 @@ class StreamAdapter:
             self.output_tokens = int(usage.get("output_tokens", 0) or 0)
             self.stats.update(event.get("ljqinfer") or {})
             finish = (
+                "length" if stop_reason == "max_tokens" else
                 "tool_calls" if stop_reason == "tool_use" else
-                "length" if self.max_tokens is not None and
-                self.output_tokens >= self.max_tokens else
                 "stop")
             payload = self._chunk({}, finish)
             payload["ljqinfer"] = dict(self.stats)

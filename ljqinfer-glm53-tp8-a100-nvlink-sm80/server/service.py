@@ -21,6 +21,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from jinja2 import Environment
 from tokenizers import Tokenizer
 from strategy.sampling_config import sampling_config, DEFAULT_TEMPERATURE
+from strategy.thinking_budget import validate_budget
 
 __all__ = ["ServiceLayer", "ServiceError", "GenerationResult", "SurfaceParser"]
 
@@ -35,7 +36,7 @@ TOKEN_ASSISTANT = 154828    # <|assistant|>
 TOKEN_OBSERVATION = 154829  # <|observation|> -> model wants a tool result
 
 STOP_IDS = {TOKEN_EOS, TOKEN_USER, TOKEN_OBSERVATION}
-DEFAULT_MAX_TOKENS = 1024
+DEFAULT_MAX_TOKENS = 16384
 
 # GLM-5.3's shipped template defaults to Max and always opens <think>.
 # API effort labels must not be silently reinterpreted as another level.
@@ -200,7 +201,7 @@ class ServiceLayer:
                  tokenizer_path: str = DEFAULT_TOKENIZER,
                  template_path: str = DEFAULT_TEMPLATE,
                  model_name: str = "ljqinfer-glm-5.2",
-                 max_output_tokens: int = 8192,
+                 max_output_tokens: int = DEFAULT_MAX_TOKENS,
                  max_total_tokens: int = 68 * 1024) -> None:
         if strategy is None or not hasattr(strategy, "query"):
             raise ServiceError("strategy must expose .query(input_ids, ...)")
@@ -290,7 +291,8 @@ class ServiceLayer:
         Anthropic output_config.effort and OpenAI reasoning_effort share one
         native contract. Extensions may express the same value, never override
         a contradictory value. This model template has no no-thinking mode or
-        hard per-thinking token budget: reject those instead of faking support.
+        hard per-thinking token budget. budget_tokens enables the DSV41F soft
+        end-token bias, not a hard truncation or a no-thinking mode.
         """
         efforts = []
         for name in ("reasoning_effort",):
@@ -309,6 +311,9 @@ class ServiceLayer:
             if value is not None:
                 efforts.append((f"{name}.{key}", value))
 
+        budgets = []
+        if "thinking_budget_tokens" in request:
+            budgets.append(request["thinking_budget_tokens"])
         thinking = request.get("thinking")
         if thinking is not None:
             if not isinstance(thinking, dict):
@@ -319,7 +324,15 @@ class ServiceLayer:
             if kind == "disabled":
                 raise ServiceError("GLM-5.3's native template does not support disabled thinking; use low effort")
             if "budget_tokens" in thinking:
-                raise ServiceError("GLM-5.3 does not support a hard thinking.budget_tokens limit; use output_config.effort")
+                budgets.append(thinking["budget_tokens"])
+
+        try:
+            budgets = [validate_budget(value) for value in budgets]
+        except ValueError as exc:
+            raise ServiceError(str(exc)) from exc
+        if len(set(budgets)) > 1:
+            raise ServiceError("conflicting thinking budget controls")
+        budget = budgets[0] if budgets else max_tokens * 8 // 10
 
         for name, value in (("enable_thinking", request.get("enable_thinking")),
                             ("chat_template_kwargs.enable_thinking",
@@ -345,7 +358,7 @@ class ServiceLayer:
             raise ServiceError("conflicting clear_thinking controls")
         return {"enable_thinking": True, "reasoning_effort": effort,
                 "clear_thinking": clears[0] if clears else True,
-                "thinking_budget_tokens": None}
+                "thinking_budget_tokens": budget}
 
     def intake(self, request: Dict[str, Any]) -> Dict[str, Any]:
         """Validate and normalise a ``/v1/messages`` payload."""
@@ -413,16 +426,18 @@ class ServiceLayer:
         if max_tokens <= 0:
             raise ServiceError("'max_tokens' must be positive")
 
+        max_tokens = min(max_tokens, self.max_output_tokens)
         thinking = self._thinking_options(request, max_tokens)
 
         plan = {"messages": messages,
                 "tools": self._normalise_tools(request.get("tools")),
-                "max_tokens": min(max_tokens, self.max_output_tokens),
+                "max_tokens": max_tokens,
                 "model": request.get("model") or self.model_name}
         try:
             plan["sampling"] = sampling_config(
                 temperature=request.get("temperature", DEFAULT_TEMPERATURE),
-                top_p=request.get("top_p", .95), seed=request.get("seed"))
+                top_p=request.get("top_p", .95), seed=request.get("seed"),
+                thinking_budget_tokens=thinking["thinking_budget_tokens"])
         except ValueError as exc:
             raise ServiceError(str(exc)) from exc
         plan.update(thinking)
@@ -470,6 +485,7 @@ class ServiceLayer:
                 kept: List[int] = []
                 for token in ids:
                     if token in STOP_IDS:
+                        queue.finish_reason = "eos"
                         if counter is not None:
                             counter[0] += len(kept) + 1
                         handle = getattr(queue, "cancel_handle", None)
@@ -491,9 +507,17 @@ class ServiceLayer:
                     yield kept, False
                 continue
             if kind == "end":
+                queue.finish_reason = event.get("finish_reason")
                 yield [], True
                 return
             raise ServiceError(f"unknown strategy event type: {kind!r}")
+
+    @staticmethod
+    def _stop_reason(queue: Queue, calls: List[Any]) -> str:
+        # Engine termination is authoritative, even with completed tool calls.
+        if getattr(queue, "finish_reason", None) in ("length", "max_tokens"):
+            return "max_tokens"
+        return "tool_use" if calls else "end_turn"
 
     def _decode_stream(self, queue: Queue,
                        counter: Optional[List[int]] = None,
@@ -622,7 +646,7 @@ class ServiceLayer:
             message_id=message_id,
             model=plan["model"],
             content=content or [{"type": "text", "text": ""}],
-            stop_reason="tool_use" if calls else "end_turn",
+            stop_reason=self._stop_reason(queue, calls),
             input_tokens=len(input_ids),
             output_tokens=counter[0],
             stats=stats)
@@ -735,7 +759,7 @@ class ServiceLayer:
               f"metrics={json.dumps(stats, ensure_ascii=False, sort_keys=True)}",
               flush=True)
         yield {"type": "message_delta",
-               "delta": {"stop_reason": "tool_use" if calls else "end_turn",
+               "delta": {"stop_reason": self._stop_reason(queue, calls),
                          "stop_sequence": None},
                "usage": {"input_tokens": len(input_ids),
                          "output_tokens": counter[0]},

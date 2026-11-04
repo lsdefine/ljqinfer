@@ -162,7 +162,7 @@ class ResidentBatch(BatchSession):
                 proposals=self.joint_drafts[key].run([outputs[i][-1] for i in self.row_ids],use_graph).tolist()
                 blocks=[[outputs[rid][-1]]+proposals[row] for row,rid in enumerate(self.row_ids)]
                 logits=self.verify(active,blocks,use_graph)
-                predicted=self.generator.selector.select(logits,[sampling[i] for i in self.row_ids],[len(outputs[i]) for i in self.row_ids]).tolist()
+                predicted=self.generator.selector.select(logits,[sampling[i] for i in self.row_ids],[len(outputs[i]) for i in self.row_ids],proposals=blocks).tolist()
                 for row,rid in enumerate(self.row_ids):
                     e,d=self.slots[row];before=e.length
                     accept=accepted_prefix(blocks[row],predicted[row])
@@ -172,6 +172,7 @@ class ResidentBatch(BatchSession):
                     consume=min(accept,1+len(extension))
                     e.commit(consume,on_commit=d.append)
                     assert e.length==d.pool.lengths[0]==before+consume
+                    sampling[rid].accept(extension)
                     outputs[rid].extend(extension);steps[rid].append(dict(start=before,consumed=consume,accepted_drafts=accept-1))
                     if on_tokens:
                         emit_start=time.perf_counter()

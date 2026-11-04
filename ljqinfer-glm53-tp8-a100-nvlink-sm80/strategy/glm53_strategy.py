@@ -71,8 +71,9 @@ def startup(devices=None, prefill_chunk_tokens=None):
         _worker.start()
 
 
-def query(input_ids, max_new_tokens, *, temperature=0., top_p=.95, seed=None):
-    config = sampling_config(temperature=temperature, top_p=top_p, seed=seed)
+def query(input_ids, max_new_tokens, *, temperature=0., top_p=.95, seed=None, thinking_budget_tokens=None):
+    config = sampling_config(temperature=temperature, top_p=top_p, seed=seed,
+                             thinking_budget_tokens=thinking_budget_tokens)
     ids = list(input_ids)
     n = int(max_new_tokens)
     if not ids or n < 1 or len(ids) + n > MAX_TOTAL_TOKENS:

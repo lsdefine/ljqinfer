@@ -1,8 +1,8 @@
 {
   "source_host": "node09",
   "source_path": "/mnt/data/kw/ljqinfer_glm53_tp8",
-  "source_commit": "ed9501e507cf75712e6729b460ac173fdf47839e",
-  "source_history_messages": 82,
+  "source_commit": "33227221986f1ae5b6c848016f489f888c53b81e",
+  "source_history_messages": 86,
   "archive_policy": "Runtime/build source and required assets only; excludes tests, reports and development docs.",
   "files": {
     ".gitignore": {
@@ -30,7 +30,7 @@
       "git_mode": "100644"
     },
     "model/glm53_batch.py": {
-      "sha256": "ba58736ec21cb115842aa59ec786a769a000169d8735b1de129d35871c0f705f",
+      "sha256": "6022d20abd981adfb12e5726bd69027a1d1631ea47ec0e6d6e0b4372a32ea81d",
       "git_mode": "100644"
     },
     "model/glm53_block.py": {
@@ -54,7 +54,7 @@
       "git_mode": "100644"
     },
     "model/glm53_generate.py": {
-      "sha256": "a393aaf822a031423d6e3f0388f444a6f50210cf2b377d63a29f37fbbd80410e",
+      "sha256": "d12719890bad80b4a738ac47523329acae8992cec997c37a88726c68bd727455",
       "git_mode": "100644"
     },
     "model/glm53_joint_attention.py": {
@@ -74,7 +74,7 @@
       "git_mode": "100644"
     },
     "model/glm53_resident.py": {
-      "sha256": "2016672b7de3be77764de4e2ec4adc98ddcea0215c83d9f73b55409995557e72",
+      "sha256": "1c19295cb7ebf024771ad343b0606bdc016dabf10d75e3cdfce98b4d3665596c",
       "git_mode": "100644"
     },
     "model/glm53_sampling.py": {
@@ -106,7 +106,7 @@
       "git_mode": "100644"
     },
     "model/sampling_runtime.py": {
-      "sha256": "7feba0e447a77fe61d346fc24a9a2a10169ae09463eb69c828205c022c07a44c",
+      "sha256": "7d394592b35b3f8af1ddceb509f247cbb0f5969f4191eb534053de85d8decc3f",
       "git_mode": "100644"
     },
     "model/wcache.py": {
@@ -378,15 +378,15 @@
       "git_mode": "100644"
     },
     "server/openai_protocol.py": {
-      "sha256": "c259094cf024c056d026c4081cf28036c96b3635573fe3e7e3cc349c56c20f2f",
+      "sha256": "b10f7a26a8d3c16587f7a29e389fafa21e20587b72ae93d725b0050d1a022ff4",
       "git_mode": "100644"
     },
     "server/server.py": {
-      "sha256": "57adcfbe2fbd58fed3e838f86fbd231a7847f854e0f3feb9c63f0a2d96e1725a",
+      "sha256": "22e1f2c8abeb1288e2d978571fa1a76c96709a1c0c0cbb2b4af87434538c636f",
       "git_mode": "100644"
     },
     "server/service.py": {
-      "sha256": "9f477cc6bc56f9f1287fd0e5e30fe916c5931795a7da12bfa24bd27e1ee2e9da",
+      "sha256": "21bbfb7674b6d606fd502eeccb20cd2ff5279adeaacd3fd09dfba592560a36f9",
       "git_mode": "100644"
     },
     "start_tp8_service.sh": {
@@ -418,7 +418,7 @@
       "git_mode": "100644"
     },
     "strategy/glm53_strategy.py": {
-      "sha256": "5524f46f091d9e23c65f4e09890d928e4cf121bf500dff1d9bcdf80de1d449ed",
+      "sha256": "c694d8127ac01a96ef05a849abb14c5fe11527e23f6f4964f2e6a73e0e6acc6a",
       "git_mode": "100644"
     },
     "strategy/host_arena.py": {
@@ -430,11 +430,15 @@
       "git_mode": "100644"
     },
     "strategy/sampling_config.py": {
-      "sha256": "cbd5e309dc2d02e24f60f83360b0e47e5e030a72f6c2642b38e7771aaf8baa2c",
+      "sha256": "a1bb59eee11a1c56c7aa72b94426979c0316c06448d3be9bd3e3a2646546696b",
       "git_mode": "100644"
     },
     "strategy/strategy.py": {
       "sha256": "9f57e1fd2d922fb32ed25e6ac1c24d4baf0d1159da8715cdb27839547f80b588",
+      "git_mode": "100644"
+    },
+    "strategy/thinking_budget.py": {
+      "sha256": "862f6bb63c6f578379b0b7e8630d950ff0a080ef5ba73e19ffb2061d36da77d6",
       "git_mode": "100644"
     }
   }

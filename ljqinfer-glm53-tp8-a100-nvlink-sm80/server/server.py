@@ -30,7 +30,7 @@ DEFAULT_PORT = 8000
 DEFAULT_ENGINE_URL = "http://127.0.0.1:62001"
 API_KEY = "devkey"
 MODEL_NAME = "glm-5.3"
-MAX_OUTPUT_TOKENS = 8192
+MAX_OUTPUT_TOKENS = service.DEFAULT_MAX_TOKENS
 MAX_TOTAL_TOKENS = 144 * 1024
 
 _state: Dict[str, Any] = {"service": None, "config": {}}
@@ -69,7 +69,7 @@ async def lifespan(app: FastAPI):
     _state["service"] = ServiceLayer(
         RemoteStrategy(cfg.get("engine_url", DEFAULT_ENGINE_URL)),
         model_name=cfg.get("model_name", "glm-5.3"),
-        max_output_tokens=cfg.get("max_output_tokens", 4096),
+        max_output_tokens=cfg.get("max_output_tokens", MAX_OUTPUT_TOKENS),
         max_total_tokens=cfg.get("max_total_tokens", 144 * 1024))
     yield
     _state["service"] = None

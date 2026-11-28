@@ -18,10 +18,10 @@ def source_resource_specs(*, batch, ratio, score_width, reindex=False):
     from this scratch declaration. Reindex borrows the full source's pending
     rows; the builder must retain these until its last reuse consumer.
     """
-    if (type(batch) is not int or not 1 <= batch <= 4 or ratio not in (1, 2)
+    if (type(batch) is not int or not 1 <= batch <= 8 or ratio not in (1, 2)
             or type(score_width) is not int or not 0 < score_width <= 1048576
             or score_width % 8):
-        raise ValueError('source requires B1..B4, ratio 1/2 and fixed aligned score width')
+        raise ValueError('source requires B1..B8, ratio 1/2 and fixed aligned score width')
     r = batch * 6
     specs = dict(hidden=((r,5120),'bfloat16'),
         slots=((batch,),'int64'), start=((batch,),'int64'), active=((batch,),'int64'),
@@ -79,7 +79,7 @@ class Source:
     """
     def __init__(self, weights, layer, tensors, prepared, *, batch, ratio,
                  score_width, norm_library, gemm_library, eps, borrowed=None,
-                 w8_prepared=None, candidate_rows=None, produce_candidates=False, parallel=None):
+                 w8_prepared=None, candidate_rows=None, produce_candidates=False, parallel=None, scratch_pages=1):
         specs = source_resource_specs(batch=batch, ratio=ratio,
             score_width=score_width, reindex=borrowed is not None)
         if (type(layer) is not int or layer < 0 or not math.isfinite(eps)
@@ -201,7 +201,7 @@ class Source:
             self.vendor = (VendorSelect(bank=t['index_bank'], table=t['table'],
                 slots=t['slots'], start=t['start'], pending=self.index_pending,
                 batch=batch, hccl_library=parallel.lib, hccl_comm=parallel.comm.value,
-                device=self.device, ratio=ratio) if borrowed is None else borrowed.vendor)
+                device=self.device, ratio=ratio, scratch_pages=scratch_pages) if borrowed is None else borrowed.vendor)
         except BaseException:
             self.close()
             raise

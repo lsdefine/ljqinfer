@@ -6311,3 +6311,472 @@ See reports/decode_half_consumers.{md,json} for scope and raw evidence.
 ```text
 Fix draft BF16 routed activation after target FP16 fusion
 ```
+
+---
+
+```text
+Switch serving weights and vision to V4.1 Flash 1017
+```
+
+---
+
+```text
+Fix compressed selector coordinates using one batched vendor plan
+```
+
+---
+
+```text
+Extend HSI select row scheduling and pool batch guard
+```
+
+---
+
+```text
+Allow KV preparation up to batch 128 and test chunk equivalence
+```
+
+---
+
+```text
+Allow batch 128 for row-wise RMS norm and RoPE
+```
+
+---
+
+```text
+Support batch 128 for HC finish and verify alias-safe chunk equivalence
+```
+
+---
+
+```text
+Allow row-wise source preparation up to batch 128
+```
+
+---
+
+```text
+Fix HSI score validity and reduce 32 candidates per tile through B8
+```
+
+---
+
+```text
+Remove unused handwritten HSI chain superseded by VendorSelect
+```
+
+---
+
+```text
+decode: allow up to B128 in draft routed activation and combine
+```
+
+---
+
+```text
+Decode: support B1..128 in target and draft expert dispatch
+```
+
+---
+
+```text
+Decode: extend HC projection and W4 preparation limits
+```
+
+---
+
+```text
+Decode: add tested B5-B8 tilings for four BF16 cube projections
+```
+
+---
+
+```text
+Decode: accept up to eight requests in top-p sampling
+```
+
+---
+
+```text
+Decode: size prefix metadata and page ownership checks for B8
+```
+
+---
+
+```text
+Decode: enable B8 row kernels without changing the B4 dispatch fast path
+```
+
+---
+
+```text
+Decode: accept B8 heads and source selector with checked scratch reservation
+```
+
+---
+
+```text
+Decode: allow B8 in TargetLayer and Engram operator contracts only
+```
+
+---
+
+```text
+Engine: isolate experimental B8 capture profile and record failed token parity gate
+```
+
+---
+
+```text
+Decode: pad three live rows on B4 and use 1.5 Mi-token B8 pool
+```
+
+---
+
+```text
+decode: default B8 via central capacity constants; drop LJQ_DECODE_B8 env switch
+```
+
+---
+
+```text
+reports: align B8 probe note with default-B8 constants; parity gate lacks discriminating power
+```
+
+---
+
+```text
+past/decode: make one row's decode state an exportable closure
+
+export_closure/import_closure move every live piece of one row -- all
+window tails, the carry rows, the cold pages with their page table and
+the position -- and nothing that is addressed by slot.  The DSpark draft
+rings live in the draft windows of the same Past, so they travel with it.
+The encoder tail is prefill scratch, dead once finish_prefill ran, and is
+deliberately not part of the closure: the closure is a decode closure.
+OP_MIGRATE exercises it in the worker by reinstalling a live row into a
+free slot.
+
+Proved by scripts/test_slot_migration.py: two twin rows with the same
+prose prompt are stepped in one batch, one of them migrates to another
+slot mid-decode, and the continuations stay identical (238/238 common
+tokens, same lengths as the unmigrated pair run); export->import->export
+is bit-identical.  A random-token prompt or two separate processes cannot
+serve as the baseline: near-ties in bf16 logits flip on their own.
+```
+
+---
+
+```text
+scripts: weigh one row transfer closure (fixed part plus per-token part)
+```
+
+---
+
+```text
+serve: hold the development front-end on 8001
+```
+
+---
+
+```text
+pd: host-local TP groups and a closure-agnostic D2D transfer
+
+A PD deployment launches both hosts as one torchrun world so a decode row
+can move rank-to-rank over HCCL. The world is only the transfer fabric:
+every collective now names a group, and the groups are built per host, so
+an eight-rank shard still reduces inside its own machine.
+
+strategy/transfer.py walks a closure once, ships the leaves in walk order
+straight out of device memory and rebuilds the container on the far side.
+It never interprets a leaf, so the closure layout can change without
+touching the transfer.
+```
+
+---
+
+```text
+pd: coalesce closure leaves into one transfer per buffer
+
+The fabric moves 15.9 GB/s per rank once a buffer is large, but a
+57-leaf closure spent all its time on round trips. Pack the leaves the
+skeleton already describes into buffers of at most 256 MiB and ship one
+buffer at a time; a leaf larger than the limit goes out on its own with
+no copy. The receiver rebuilds the same plan from the skeleton alone, so
+the transfer still knows nothing about what a leaf means.
+
+Cross-host run: rank 0 on A23 hands 57 leaves to rank 8 on A22 and the
+receiver reports every leaf bit-identical, installed at slot 0 pos 348.
+```
+
+---
+
+```text
+pd: decode on a second host, driven by the closure hand-off
+
+node0 keeps prefill and the service queue; node1 adopts the closure over
+D2D and runs the existing decode loop untouched, streaming tokens back to
+the originating queue.  The control plane is a small JSON link between the
+two rank zeros: a reader thread turns blocking recv into a local inbox, so
+the prefill loop can poll it without relying on gloo's async completion
+probe, which never reports done on this cross-host group.
+
+scripts/serve_pd.sh launches either node without environment switches.
+```
+
+---
+
+```text
+pd: decode-side admission gate for handed-off closures
+
+can_adopt checks slots, row capacity and the KV page reservation before a
+closure is taken, so the hand-off asks first and only pops a lane it can
+host; a refusal travels as a data-plane error instead of killing the
+engine, and the prefill host releases orphaned rows so it can keep
+prefilling while it still holds a rejected closure.
+```
+
+---
+
+```text
+pd: segment handoff timing (wire/install/ctrl + closure bytes) and record measurement findings
+```
+
+---
+
+```text
+pd: add out-of-band HCCL p2p PoC (2-rank domain without global world)
+```
+
+---
+
+```text
+pd: move control plane off the torch world onto a socket (TcpLink)
+```
+
+---
+
+```text
+pd: time the hand-off inside send_closure and the command broadcast
+```
+
+---
+
+```text
+pd: build a two-rank hand-off domain outside the shared world
+```
+
+---
+
+```text
+pd: stand up the hand-off domains while the engine boots
+```
+
+---
+
+```text
+pd: hand the payload straight to its peer, and stop proving it twice
+```
+
+---
+
+```text
+pd: give each node its own torch world
+
+Prefill and decode no longer rendezvous into one 16-rank world.  Each host
+launches torchrun --nnodes=1 --nproc_per_node=8 and the two halves meet
+afterwards over the TCP control link, which now also carries the HCCL root
+info that opens the out-of-band pair domains.
+
+Who prefills and who decodes is deployment, not code: config/cluster.json
+lists each node by host name with its address and role, and both hosts read
+the same file.  --role still overrides it, which is how the single-node
+path keeps saying solo.
+
+Verified on both hosts: 8/8 OOB_READY per side, CONTROL_LINK_UP
+role=prefill|decode, health 200, and a real completion through P->D.
+Single-node serve.sh re-verified unchanged.
+```
+
+---
+
+```text
+handoff: wait without a deadline, and meet after the weights load
+
+The control socket stood before load() with a 120s deadline, so the two
+hosts had to be launched within the same two-minute window or both died
+-- one refused, one timed out. The link now stands after load(): each
+side finishes its own thirty seconds of work first, then waits with no
+deadline at all, logging every thirty seconds while it does. Launch
+order and launch gap stop being part of the deployment contract.
+```
+
+---
+
+```text
+serve_pd: the launcher waits as long as the engine does
+
+The engine now meets its peer with no deadline, but the script still gave
+up after three hundred seconds and -- because start is 'start_engine ||
+exit 1' -- took the API front end down with it: a node whose ranks were
+all up, linked and OOB-ready would sit there with nothing listening on
+8001.  The wait is now open-ended and ends on the only thing that is
+really an error, the engine process going away.
+```
+
+---
+
+```text
+oob, transfer: let a closure cross the fabric without pinning the host
+
+A hand-off used to block whichever side arrived first: the receiver sat in
+HCCL recv until prefill let the sender go, and measurement put the whole
+0.5-1s of it in that wait, not in the 20ms the bytes actually take.  So the
+fabric gets non-blocking verbs -- post_send, post_recv, fence, drain -- and
+the closure gets two new ways to travel on them.
+
+post_closure queues a closure and hands back the event plus the glue
+buffers, which the caller must hold: the pack is temporary device memory and
+collecting it while HCCL still reads it would corrupt the transfer silently.
+
+ClosureReceiver cannot queue everything at once, because each stage's shape
+lives in bytes that have not arrived -- the header sizes the frame, the frame
+lays out the leaves.  It posts one stage at a time and poll() returns False
+until that stage lands, so the caller keeps stepping meanwhile.  Once the
+skeleton is down every leaf group is posted together, which leaves only two
+waits on the whole trip.
+
+Measured with the sender holding its device for two seconds: opening the
+receive costs 1.5ms, the receiver takes 1126 steps while it waits, the three
+stages advance in 3ms, and 22 leaves across 17MB arrive byte-identical.
+```
+
+---
+
+```text
+scripts: prove the receive does not pin the host, and the closure survives
+
+Two checks, because the claim has two halves.  oob_async_selfcheck has the
+sender hold its device while the receiver counts the steps it can still take;
+closure_async_selfcheck sends a closure shaped like a real hand-off -- nested,
+mixed dtypes, one leaf too big to glue -- and compares a digest of every leaf.
+```
+
+---
+
+```text
+notes: why the hand-off waits, and the shape of the fix
+```
+
+---
+
+```text
+hand-off: let a closure cross without either host waiting on it
+
+Six at once used to make decode wait 0.46-1.03s on the wire; it now waits
+0.000 and adopt costs 11ms instead of 0.44s. The receive posts and the main
+loop harvests it, so neither host drives the fabric from the thread that
+runs the model.
+
+Closures cross one at a time. HCCL Send/Recv have no tag and pair in call
+order on a communicator, so posting six receives up front made rid=1's
+header read rid=0's first leaf -- a 4189038573726737019 byte length and six
+HTTP 400s. FABRIC_DEPTH=1 states that constraint where it is enforced.
+
+A control message for an unknown row no longer raises. One stray ready for
+an abandoned row used to kill all eight ranks of the prefill host.
+```
+
+---
+
+```text
+hand-off: let the sender queue the closure instead of escorting it
+
+The prefill host used to hand a closure over by sending it itself: send_row
+called the blocking send_closure and only returned once the last byte was on
+the wire, then freed the slot on the spot.  That made the main loop -- the one
+thing that should only ever compute -- pay for the transfer, and the bill was
+visible: send took 16ms when the peer happened to be waiting and 205ms when it
+was not.
+
+Now the main loop only posts.  post_closure queues the skeleton and the leaves
+on the hand-off stream and hands back an event plus the tensors to keep alive;
+the row goes into self.outbound and the slot is NOT freed yet, because the
+pages are still being read by the fabric.  The queue is the second line of
+execution, and it is strictly serial -- which is not a tuning choice: HCCL
+Send/Recv carry no tag and pair up in call order, so two closures in flight
+would read each other's bytes.
+
+Settling is deliberately not done with event.query() at some convenient
+moment.  close_row runs on all eight ranks, and a query returns whatever each
+rank's stream happens to have finished, so ranks would disagree about which
+slots are free -- a split brain that is far nastier than the stall this commit
+is about.  Instead every rank settles at the same place: the top of the next
+send, step or open command, with a plain synchronize on the hand-off stream.
+By then the transfer is long done, so it costs nothing, and all ranks free the
+same rows in the same order.  Open settles too, so a reused rid can never land
+on a row that is still being shipped.
+
+Measured, six requests at once: send 15-18ms with wire 5-7ms, flat, the 205ms
+tail gone; the receiver still blocks 0.000s on the wire; no errors, no strays.
+TTFT is unchanged at this closure size (1MB) -- the six-way figure is set by
+prefill queueing, not by the hand-off -- so this commit buys back the main
+loop and the tail, and the TTFT win arrives with long contexts.
+```
+
+---
+
+```text
+multi-P/D roster: front keeps the board, decode nodes report live slots
+
+front (server/server.py) gains a tiny registry: nodes beat in, stale ones
+expire, /nodes serves the roster.  A decode host runs a Beacon on its own
+thread, so the decode loop only ever does one integer assignment per turn.
+Idle hosts now say so before blocking on recv(), or the count would freeze
+on whatever was left when the last lane closed.
+
+Solo and 1P1D both stay as they were: with no front end configured the
+beacon is a quiet no-op, and nothing in the engine asks who else is up.
+
+Verified on A23+A22: roster shows the decode host with free 8 -> 5 -> 8
+under three concurrent streams, beacon reconnects on its own when the
+front end starts late, and solo answers with an empty roster.
+```
+
+---
+
+```text
+prefill dials the roster, not the file
+
+A prefill node asked the config file which host decodes and took the
+first name on the list.  That answer cannot grow: a second decode host
+would sit idle, and a dead one would still be dialled.
+
+decode_peers() reads the notice board instead and returns the live
+decode hosts, emptiest first.  The file stays the fallback, because the
+front end usually is not listening yet when prefill starts -- so 1P1D
+behaves exactly as before, by the same code path it always used.
+```
+
+---
+
+```text
+front end answers on 8000 again, and the port lives in the cluster file
+
+The development service had been moved to 8001 while the roster work was in
+flight. Put it back on 8000 and stop spreading the number through the code:
+cluster.json now carries front_port explicitly, which is what handoff and the
+decode beacon already read, so the uvicorn constant and the health probe in
+serve_pd.sh are the only places left that need the literal.
+```
+
+---
+
+```text
+bench: drive a 1P1D pair and two solo nodes from one clock
+
+Comparing a disaggregated pair against two lone machines is only honest if
+both shapes answer the same prompt for the same output length and the numbers
+come from what the server reports per request, not from wall time guesses.
+```

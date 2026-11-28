@@ -11,8 +11,8 @@ import torch
 
 class TopPSampler:
     def __init__(self, batch, allocate, parallel, temperature, seed, bias, output):
-        if not 1 <= batch <= 4:
-            raise ValueError('top-p requires B1..4')
+        if not 1 <= batch <= 8:
+            raise ValueError('top-p requires B1..8')
         self.batch, self.rows, self.parallel = batch, batch * 6, parallel
         self.temperature, self.seed, self.bias, self.output = temperature, seed, bias, output
         a, r, n = allocate, self.rows, 129280

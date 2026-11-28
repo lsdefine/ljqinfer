@@ -99,6 +99,63 @@ def _layer() -> ServiceLayer:
     return layer
 
 
+# -- cluster membership -------------------------------------------------
+# A notice board, not a scheduler.  Nodes announce themselves here and read
+# off who else exists; *which* decoder actually takes a given row is settled
+# later and elsewhere, between the two nodes performing the hand-off, which
+# are the only parties who know the truth about free space at that instant.
+# Solo (single-machine) mode never calls any of this: nobody registers, the
+# table stays empty, and every endpoint below simply reports an empty
+# cluster.  That is the whole of the isolation between the modes.
+from strategy.registry import NODE_TTL, Registry
+
+_cluster = Registry()
+
+
+@app.post("/register")
+async def register(request: Request) -> Dict[str, Any]:
+    """A node announcing itself.  Idempotent, so restarts need no cleanup."""
+    body = await request.json()
+    try:
+        node = _cluster.register(body["id"], body["role"], body["addr"],
+                                 body.get("slots") or 0)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail={
+            "type": "error",
+            "error": {"type": "invalid_request_error", "message": str(exc)}})
+    if body.get("free") is not None:
+        _cluster.beat(body["id"], free=body["free"])
+    return {"ok": True, "ttl": NODE_TTL, "node": node}
+
+
+@app.post("/beat")
+async def beat(request: Request) -> Dict[str, Any]:
+    """Liveness, plus the one fact that moves fast: free slots.
+
+    ``register: true`` in the reply means we have never heard of this node
+    -- the front end was restarted and lost the table -- and the caller
+    should announce itself again.  No persistence, no quorum; everybody
+    simply says who they are every couple of seconds.
+    """
+    body = await request.json()
+    known = _cluster.beat(body.get("id"), free=body.get("free"))
+    return {"ok": known, "register": not known}
+
+
+@app.post("/unregister")
+async def unregister(request: Request) -> Dict[str, Any]:
+    """A node leaving on purpose, so its peers stop offering it work now
+    rather than after the time-to-live expires."""
+    body = await request.json()
+    return {"ok": _cluster.drop(body.get("id"))}
+
+
+@app.get("/nodes")
+async def nodes() -> Dict[str, Any]:
+    """Who is up.  Prefill nodes poll this to learn their decoders."""
+    return _cluster.snapshot()
+
+
 @app.get("/health")
 async def health() -> Dict[str, Any]:
     return {"status": "ok" if _state.get("service") else "starting",

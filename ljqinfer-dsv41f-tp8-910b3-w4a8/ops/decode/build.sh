@@ -19,7 +19,7 @@ fi
 if [ "${1:-}" = "--tiling" ] || [ "${1:-}" = "--draft-vocab-tiling" ] || [ "${1:-}" = "--markov-tiling" ] || [ "${1:-}" = "--draft-down-tiling" ]; then
   TILING_SOURCE=wo_b_tiling.cpp
   PREFIX=
-  ROWS="6 12 18 24"
+  ROWS="6 12 18 24 30 36 42 48"
   if [ "$1" = "--draft-vocab-tiling" ]; then
     TILING_SOURCE=draft_vocab_tiling.cpp
     PREFIX=draft_vocab_
@@ -27,7 +27,7 @@ if [ "${1:-}" = "--tiling" ] || [ "${1:-}" = "--draft-vocab-tiling" ] || [ "${1:
   if [ "$1" = "--markov-tiling" ]; then
     TILING_SOURCE=markov_tiling.cpp
     PREFIX=markov_
-    ROWS="1 2 3 4"
+    ROWS="1 2 3 4 5 6 7 8"
   fi
   if [ "$1" = "--draft-down-tiling" ]; then
     TILING_SOURCE=draft_down_tiling.cpp

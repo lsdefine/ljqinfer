@@ -65,7 +65,7 @@ extern "C" __global__ __aicore__ void hc_project_kernel(
 }
 extern "C" int dec_hc_project(void* stream,const void* x,const void* w,
  void* z,void* stats,uint32_t batch,float eps){
- if(!stream||batch<1||batch>4||!(eps>0&&eps<=FLT_MAX))return -1;
+ if(!stream||batch<1||batch>128||!(eps>0&&eps<=FLT_MAX))return -1;
  const void* ptrs[]={x,w,z,stats};
  uint64_t rows=batch*6,sizes[]={rows*K*2,uint64_t(N)*K*4,rows*N*4,rows*4};
  for(int i=0;i<4;++i){if(!aligned(ptrs[i]))return -1;

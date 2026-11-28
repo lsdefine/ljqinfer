@@ -18,12 +18,27 @@
 源部署路径 `/data/ljqinfer_dsv41f_tp8`，模型路径 `/data/models/DeepSeek-V4.1-Flash`。
 使用 `/data/apps/ascend-cann9/bin/python` 所在虚拟环境，按 `model/prefill_build.py`、`ops/decode/build.sh` 准备构建。
 
+引擎同时支持**单机（P/D 合一）**与**PD 分离**两种形态，由启动脚本选择，互不干扰。
+
+单机：
+
 ```bash
 LJQ_TQE=1 bash scripts/serve.sh start
 bash scripts/serve.sh status
 ```
 
-API 端口 `8000`，引擎 RPC `127.0.0.1:62001`；日志位于 `/data/logs/`。
+PD 分离（1P1D 起步，协议上支持多 P 多 D）：角色、地址与前端端口全部由 `config/cluster.json` 声明，参与的每台机器各放一份（节点本地盘不共享）。**先起 decode，再起 prefill 与前端**，因为 prefill 需要 decode 的带外握手端口已在监听。
+
+```bash
+# decode 节点
+bash scripts/serve_pd.sh start decode
+# prefill 节点（同机启动 API 前端）
+bash scripts/serve_pd.sh start prefill
+bash scripts/serve_pd.sh status
+```
+
+API 端口 `8000`（front 监听 `0.0.0.0`），引擎 RPC `127.0.0.1:62001`；日志位于 `/data/logs/`。
+PD 形态下 `GET /nodes` 返回在线名册与每个 decode 节点的实时空闲槽位，decode 侧通过 `POST /beat` 心跳上报。
 
 ## 本轮优化与验证
 
@@ -33,7 +48,29 @@ API 端口 `8000`，引擎 RPC `127.0.0.1:62001`；日志位于 `/data/logs/`。
 - 5分钟服务观察59次主动请求全部成功；16项索引边界回归、6项完整生成语义用例通过。此结论不等于与旧实现logits逐位一致。
 - 部署必须使用本机 CANN 9.0.1 + torch/torch_npu 2.10 环境；同步源码同时更新匹配的 AscendC 产物（本轮 `ops/kernels/libhc.so` 已变化）。主机JIT桥接扩展由新源码在本机重建；不拷贝权重/GMM缓存。
 
-## 当前发布（7dfd7d4）
+## 当前发布（bbf4569）· PD 分离
+
+2026-11-28：在不改动单机路径的前提下补齐 P/D 解耦，源提交 `bbf4569`。
+
+- **带外握手** `strategy/oob.py`：P 与 D 不再绑进同一个 torch world，改为 `HcclGetRootInfo` + `HcclCommInitRootInfo` 建立两方通信域，独立 stream 收发，按字节传输。节点可各自启停。
+- **异步交接** `strategy/handoff.py`：双线程而非多线程——主线程只管计算，发送线程排队投递 KV 闭包，避免 P 算下一条时把已完成闭包压在集合通信上。
+- **注册式总控** `strategy/registry.py`、`strategy/beacon.py`：front 持有名册，decode 节点心跳上报存活与空闲槽位；心跳在后台线程，decode 主循环只做一次整数赋值。
+- **入场背压**：decode 侧上车检查覆盖槽位与 KV 页预算两项，任一不足即拒收，P 持有闭包等待，并在继续下一条 prefill 前判断是否仍有空间。拒收是正常流控，不是错误。
+
+实测口径（1P1D，A2 两机，8 槽/节点）：
+
+| 项目 | 实测 |
+|---|---|
+| TTFT（14 条真实请求，min/中位/max） | 0.397 / 0.485 / 0.854 秒 |
+| decode 吞吐（中位，含 MTP） | 119 tok/s，MTP 接受 3.02 token/步 |
+| PD 交接耗时 | P 侧 send 0.013~0.016 秒；D 侧 arrive 0.029~0.040 秒（闭包 0.75~24 MB） |
+| prefill 背压停等、队列等待 | 累计 0.000 秒 |
+
+- 上表来自一次连续真实使用观测（含多轮对话，前缀缓存命中 0.84~0.99），batch 恒为 1，不等同于独占重复基准或长期稳定性保证。
+- 1P1D 相对两台单机各自服务的并行吞吐约 0.49×，经定因为槽位比（PD 配置每节点 8 槽 vs 单机 16 槽）而非传输开销；`POOL_TOKENS` 显式传入，池大小与 `SLOTS` 无关。
+- 该形态是接口化的：只要协议一致，可换接不同并行度的 decode 节点（如 EP16）；当前实现与权重布局仍按 TP8 校验，跨并行度接入未做验证。
+
+## 历史发布（7dfd7d4）
 
 2026-10-14：A2-1、A2-2、A2-3统一来源 `7dfd7d4`，API均使用8000。三机165项来源文件SHA256全部一致；A2-1/A2-2在本机重编sampling、norm、attention三份AscendC库后重启加载，旧文件留有回滚备份。
 
@@ -61,5 +98,6 @@ A2-2 的冷缓存改动已纳入来源提交 `1f05dd3`：缓存核心与 Torch �
 
 ## 来源
 
-源提交 `7dfd7d49ef50abcf7ba608c1c29bf23c8a0ab343`；归档默认 key 调整为 `devkey`。
-速度见[主 README](../README.md)（历史实测口径未变），487 条开发提交消息见 [GIT_HISTORY.md](GIT_HISTORY.md)。
+源提交 `bbf4569`（PD 分离与注册式总控）；归档默认 key 调整为 `devkey`。
+速度见[主 README](../README.md)（历史实测口径未变），536 条开发提交消息见 [GIT_HISTORY.md](GIT_HISTORY.md)。
+归档不含 `.git`、模型权重、`.so` 与运行日志；`config/cluster.json` 与部分自检脚本保留了开发内网地址作为配置范例，部署时按实际改写。

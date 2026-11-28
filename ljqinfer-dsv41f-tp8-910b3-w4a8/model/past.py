@@ -202,7 +202,7 @@ class SourcePast:
         # uncommitted rows there, so a reader can see them in page form
         # while canonical history stays untouched.
         self.index_pool = PagedPool(pt, ratio, index_dim, device, index_dtype,
-                                    reserve=1)
+                                    reserve=max(1,(2*min(8,pt.n_slots)*128 + pt.page_tokens//ratio-1)//(pt.page_tokens//ratio)))
         if ratio > 1:
             # Canonical committed residuals: absolute position % (2*ratio).
             # Verify reads this ring without publishing rejected rows;
@@ -649,3 +649,63 @@ class SlotPool:
         self.set_pos(slot, end)
         if end:
             self.replay_pending.add(slot)
+
+    def export_closure(self, slot: int) -> Dict:
+        """Everything one row needs to decode its next token, slot removed.
+
+        The cold path hands over global history only and asks the receiver to
+        replay the last window (and to still hold the prompt).  A closure adds
+        the hot rings -- including the three DSpark draft rings -- and the
+        compressor carry, so a receiver can decode immediately, into any free
+        slot, without the prompt and without replay.  Absolute ``pos`` is the
+        only coordinate inside: ring rows are exported window-relative and
+        paged rows by logical interval, so no physical page or slot id leaks.
+        A closure is a *decode* closure: the encoder tail the prefill pass
+        leaves on the slot is scratch for CED and for appending a further
+        prompt chunk, it is dead once decoding started, and it is deliberately
+        not carried over -- a receiver installs a closure to decode, not to
+        extend the prompt.  Image spans are hot-only and genuinely untrans-
+        ferable, so a row still holding one is rejected here.  TP8 shards are
+        per-rank: rank i's closure may only be imported by rank i.
+        """
+        pos = self.pos[slot]
+        assert pos > 0, "an empty slot has no closure"
+        assert slot not in self.free_slots, "a free slot has no closure"
+        assert slot not in self.replay_pending, "hot rings are stale; replay first"
+        assert slot not in self.image_spans, "image spans are not transferable"
+        return {
+            "version": "41-closure-v1",
+            "pos": pos,
+            "window": self.window,
+            "global": [self.export_cold(slot, 0, pos)],
+            "windows": {layer: window.export_tail(slot, pos)
+                        for layer, window in self.windows.items()},
+            "carry": {layer: source.export_tail(slot)
+                      for layer, source in self.sources.items()},
+        }
+
+    def import_closure(self, slot: int, closure: Mapping) -> int:
+        """Install a closure into a fresh slot; decodable with no replay.
+
+        Mirrors export_closure exactly: every layer must be present, so a
+        truncated transfer fails here instead of decoding stale rings.  Paged
+        history lands first (which zeroes the rings and marks replay), then the
+        rings and carry overwrite it and the replay mark is cleared.
+        """
+        assert closure.get("version") == "41-closure-v1"
+        pos = int(closure["pos"])
+        assert int(closure["window"]) == self.window
+        assert 0 < pos <= self.pool_tokens, "closure longer than the paged pool"
+        assert self.pos[slot] == 0, "import into an empty slot only"
+        windows = {int(layer): blob for layer, blob in closure["windows"].items()}
+        carry = {int(layer): blob for layer, blob in closure["carry"].items()}
+        assert set(windows) == set(self.windows), "every layer ring required"
+        assert set(carry) == set(self.sources), "every source carry required"
+        end = self.import_cold(slot, list(closure["global"]))
+        assert end == pos
+        for layer, blob in windows.items():
+            self.windows[layer].import_tail(slot, pos, blob)
+        for layer, blob in carry.items():
+            self.sources[layer].import_tail(slot, blob)
+        self.replay_pending.discard(slot)
+        return pos

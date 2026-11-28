@@ -1,0 +1,16 @@
+{
+  "control_port": 29681,
+  "nodes": [
+    {
+      "hostname": "fdwl-0001.novalocal",
+      "address": "192.168.31.14",
+      "role": "prefill"
+    },
+    {
+      "hostname": "fdwl-0005.novalocal",
+      "address": "192.168.31.20",
+      "role": "decode"
+    }
+  ],
+  "front_port": 8000
+}

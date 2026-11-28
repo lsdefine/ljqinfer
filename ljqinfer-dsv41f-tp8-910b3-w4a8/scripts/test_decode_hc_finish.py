@@ -61,5 +61,19 @@ for batch in range(1,5):
   row=dict(batch=batch,moe=moe,bit_exact=True,baseline_us=a,candidate_us=b,saving_us=a-b,samples=times)
   results.append(row);print(json.dumps(row),flush=True)
   del ga,gb
+# Single large submission must match independent B4 submissions, including aliasing.
+for batch in (8,64,128):
+ rows=batch*6
+ x=torch.randn(rows,5120,device='npu');shared=torch.randn_like(x)
+ res=torch.randn(rows,4,5120,device='npu',dtype=torch.bfloat16)
+ post=torch.randn(rows,4,device='npu');comb=torch.randn(rows,4,4,device='npu')
+ for moe in (False,True):
+  ref=torch.empty_like(res);out=torch.empty_like(res);alias=res.clone()
+  for i in range(0,rows,24):
+   k=slice(i,i+24)
+   call(new,'dec_hc_finish',x[k],shared[k] if moe else None,res[k],post[k],comb[k],ref[k],4)
+  for residual,dst in ((res,out),(alias,alias)):
+   call(new,'dec_hc_finish',x,shared if moe else None,residual,post,comb,dst,batch)
+   torch.npu.synchronize();assert torch.equal(dst.view(torch.int16),ref.view(torch.int16)),(batch,moe)
 print('RESULT_JSON',json.dumps(results))
 print('PASS',len(results),flush=True)

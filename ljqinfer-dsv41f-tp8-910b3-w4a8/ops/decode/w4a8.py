@@ -67,8 +67,8 @@ class W4A8GroupedMatmul:
         self.scale, self.bias = scale, bias
         self._held = held
         self.q, self.raw, self.projected = quantized, raw_quantized, projected
-        if m > 144:
-            raise ValueError('decode input preparation supports at most 144 routed rows')
+        if m > 4608:
+            raise ValueError('decode input preparation supports at most 4608 routed rows')
         # Resolve fixed pointers before capture; no runtime compile or fallback.
         self._prepare_lib = C.CDLL(str(Path(__file__).with_name('libdecode_w4_prepare.so')))
         self._prepare = self._prepare_lib.dec_w4_prepare

@@ -24,10 +24,10 @@ def commit_resource_specs(batch, windows, sources):
     checked is the output receipt; col5 is a batch-wide error, not a host read.
     No hidden workspace. Descriptor tensors stay immutable after upload.
     """
-    if (type(batch) is not int or not 1 <= batch <= 4
+    if (type(batch) is not int or not 1 <= batch <= 8
             or type(windows) is not int or not 1 <= windows <= 43
             or type(sources) is not int or not 0 <= sources <= 4):
-        raise ValueError('commit requires B1..4, 1..43 windows, 0..4 full sources')
+        raise ValueError('commit requires B1..8, 1..43 windows, 0..4 full sources')
     return dict(descriptors=((windows+sources,12), 'int64'),
                 host_descriptors=((windows+sources,12), 'int64'),
                 checked=((batch,8), 'int64'))

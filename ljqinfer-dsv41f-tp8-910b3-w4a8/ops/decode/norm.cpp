@@ -20,7 +20,7 @@
 using namespace AscendC;
 KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 namespace {
-constexpr uint32_t Q=6, MAX_BATCH=4, MAX_N=5120, MAX_BLOCKS=40;
+constexpr uint32_t Q=6, MAX_BATCH=8, SMALL_DISPATCH_BATCH=4, MAX_ROW_BATCH=128, MAX_N=5120, MAX_BLOCKS=40;
 inline bool aligned(const void* p) { return p && !(uintptr_t(p)&31); }
 inline bool overlap(const void* a, uint64_t an, const void* b, uint64_t bn) {
     uintptr_t x=uintptr_t(a), y=uintptr_t(b);
@@ -106,7 +106,7 @@ extern "C" __global__ __aicore__ void decode_rope_kernel(
 }
 extern "C" int dec_rms_norm_f32(void* stream,void* x,void* w,void* y,
     uint32_t batch,uint32_t n,float eps){
-    if(!stream||!aligned(x)||!aligned(y)||(w&&!aligned(w))||!batch||batch>MAX_BATCH||
+    if(!stream||!aligned(x)||!aligned(y)||(w&&!aligned(w))||!batch||batch>MAX_ROW_BATCH||
        !(n==128||n==512||n==1280||n==5120)||!(eps>0.0f&&eps<=FLT_MAX))return -1;
     uint32_t rows=batch*Q,blocks=blocks_for(rows);uint64_t bytes=uint64_t(rows)*n*2;
     if((x!=y&&overlap(x,bytes,y,bytes))||(w&&overlap(w,n*4,y,bytes)))return -1;
@@ -115,7 +115,7 @@ extern "C" int dec_rms_norm_f32(void* stream,void* x,void* w,void* y,
 }
 extern "C" int dec_rope(void* stream,void* x,void* freqs,void* y,
     uint32_t batch,uint32_t heads,uint32_t dim,uint32_t inverse){
-    if(!stream||!aligned(x)||!aligned(freqs)||!aligned(y)||!batch||batch>MAX_BATCH||
+    if(!stream||!aligned(x)||!aligned(freqs)||!aligned(y)||!batch||batch>MAX_ROW_BATCH||
        !heads||heads>128||!(dim==128||dim==512)||inverse>1)return -1;
     uint32_t rows=batch*Q,blocks=blocks_for(rows*heads);
     uint64_t bytes=uint64_t(rows)*heads*dim*2;
@@ -481,7 +481,7 @@ extern "C" __global__ __aicore__ void decode_dispatch_kernel(
     GM_ADDR X,GM_ADDR I,GM_ADDR P,GM_ADDR Y,GM_ADDR W,GM_ADDR V,GM_ADDR E,
     uint32_t pairs,uint32_t blocks){
     if(GetBlockIdx()>=blocks)return;
-    constexpr int32_t D=5120,EX=384,CAP=MAX_BATCH*Q*6;
+    constexpr int32_t D=5120,EX=384,CAP=SMALL_DISPATCH_BATCH*Q*6;
     TPipe pipe;TBuf<TPosition::VECCALC> bi,bp,bx,be,bv,bw,bc;
     pipe.InitBuffer(bi,((CAP*8+31)/32)*32);
     pipe.InitBuffer(bp,((CAP*4+31)/32)*32);
@@ -546,10 +546,46 @@ extern "C" __global__ __aicore__ void decode_dispatch_kernel(
         DataCopy(gy[uint64_t(dst)*D],x,D);PipeBarrier<PIPE_ALL>();
     }
 }
+// For B>4, publish the stable permutation once, then scatter on the same stream.
+// One metadata lane; UB at B128 is <= 24*4608 + 2*384*8 bytes.
+__global__ __aicore__ void moe_group_large(GM_ADDR I,GM_ADDR P,GM_ADDR W,GM_ADDR V,GM_ADDR E,
+                                        uint32_t pairs,uint32_t experts){
+    if(GetBlockIdx()!=0)return;
+    TPipe pipe;TBuf<TPosition::VECCALC> ib,pb,vb,wb,eb,cb;
+    uint32_t np=(pairs+7)/8*8;
+    pipe.InitBuffer(ib,np*8);pipe.InitBuffer(pb,np*4);pipe.InitBuffer(vb,np*8);
+    pipe.InitBuffer(wb,np*4);pipe.InitBuffer(eb,experts*8);pipe.InitBuffer(cb,experts*8);
+    auto ids=ib.Get<int64_t>();auto prob=pb.Get<float>();auto inv=vb.Get<int64_t>();
+    auto weight=wb.Get<float>();auto ends=eb.Get<int64_t>();auto cursor=cb.Get<int64_t>();
+    GlobalTensor<int64_t> gi,gv,ge;GlobalTensor<float> gp,gw;
+    gi.SetGlobalBuffer((__gm__ int64_t*)I);gv.SetGlobalBuffer((__gm__ int64_t*)V);
+    ge.SetGlobalBuffer((__gm__ int64_t*)E);gp.SetGlobalBuffer((__gm__ float*)P);gw.SetGlobalBuffer((__gm__ float*)W);
+    DataCopyPad(ids,gi,DataCopyExtParams{1,pairs*8,0,0,0},DataCopyPadExtParams<int64_t>{false,0,0,0});
+    DataCopyPad(prob,gp,DataCopyExtParams{1,pairs*4,0,0,0},DataCopyPadExtParams<float>{false,0,0,0});
+    fence<HardEvent::MTE2_S>();
+    for(uint32_t e=0;e<experts;++e)ends.SetValue(e,0);
+    for(uint32_t j=0;j<pairs;++j){int e=ids.GetValue(j);ends.SetValue(e,ends.GetValue(e)+1);}
+    int64_t total=0;
+    for(uint32_t e=0;e<experts;++e){cursor.SetValue(e,total);total+=ends.GetValue(e);ends.SetValue(e,total);}
+    for(uint32_t j=0;j<pairs;++j){int e=ids.GetValue(j);int64_t dst=cursor.GetValue(e);
+        cursor.SetValue(e,dst+1);inv.SetValue(j,dst);weight.SetValue(dst,prob.GetValue(j));}
+    fence<HardEvent::S_MTE3>();DataCopy(ge,ends,experts);
+    DataCopyPad(gv,inv,DataCopyExtParams{1,pairs*8,0,0,0});DataCopyPad(gw,weight,DataCopyExtParams{1,pairs*4,0,0,0});
+}
+__global__ __aicore__ void moe_scatter_large(GM_ADDR X,GM_ADDR V,GM_ADDR Y,uint32_t pairs,uint32_t choices,uint32_t blocks){
+    if(GetBlockIdx()>=blocks)return;
+    constexpr uint32_t D=5120;TPipe pipe;TBuf<TPosition::VECCALC> vb,xb;
+    pipe.InitBuffer(vb,((pairs+3)/4)*32);pipe.InitBuffer(xb,D*2);
+    auto inv=vb.Get<int64_t>();auto x=xb.Get<bfloat16_t>();GlobalTensor<int64_t> gv;GlobalTensor<bfloat16_t> gx,gy;
+    gv.SetGlobalBuffer((__gm__ int64_t*)V);gx.SetGlobalBuffer((__gm__ bfloat16_t*)X);gy.SetGlobalBuffer((__gm__ bfloat16_t*)Y);
+    DataCopyPad(inv,gv,DataCopyExtParams{1,pairs*8,0,0,0},DataCopyPadExtParams<int64_t>{false,0,0,0});fence<HardEvent::MTE2_S>();
+    for(uint32_t j=GetBlockIdx();j<pairs;j+=blocks){uint32_t dst=inv.GetValue(j);
+        DataCopy(x,gx[(j/choices)*D],D);fence<HardEvent::MTE2_MTE3>();DataCopy(gy[dst*D],x,D);fence<HardEvent::MTE3_MTE2>();}
+}
 extern "C" int dec_dispatch(void* stream,const void* x,const void* ids,
     const void* probability,void* rows,void* sorted_probability,void* inverse,
     void* ends,uint32_t batch){
-    if(!stream||!batch||batch>MAX_BATCH)return -1;
+    if(!stream||!batch||batch>MAX_ROW_BATCH)return -1;
     const void* ptrs[]={x,ids,probability,rows,sorted_probability,inverse,ends};
     uint64_t tokens=batch*Q,pairs=tokens*6;
     uint64_t sizes[]={tokens*5120*2,pairs*8,pairs*4,pairs*5120*2,pairs*4,pairs*8,384*8};
@@ -557,6 +593,11 @@ extern "C" int dec_dispatch(void* stream,const void* x,const void* ids,
     for(int i=3;i<7;++i)for(int j=0;j<i;++j)
         if(overlap(ptrs[i],sizes[i],ptrs[j],sizes[j]))return -1;
     uint32_t blocks=blocks_for(uint32_t(pairs));
+    if(batch>SMALL_DISPATCH_BATCH){
+        moe_group_large<<<1,nullptr,stream>>>((uint8_t*)ids,(uint8_t*)probability,(uint8_t*)sorted_probability,
+            (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),384);
+        moe_scatter_large<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)inverse,(uint8_t*)rows,uint32_t(pairs),6,blocks);return 0;
+    }
     decode_dispatch_kernel<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)ids,
         (uint8_t*)probability,(uint8_t*)rows,(uint8_t*)sorted_probability,
         (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),blocks);return 0;
@@ -862,7 +903,7 @@ extern "C" __global__ __aicore__ void ds_dispatch_kernel(
     GM_ADDR X,GM_ADDR I,GM_ADDR P,GM_ADDR Y,GM_ADDR W,GM_ADDR V,GM_ADDR E,
     uint32_t pairs,uint32_t blocks){
     if(GetBlockIdx()>=blocks)return;
-    constexpr int32_t D=5120,EX=128,CAP=MAX_BATCH*Q*3;
+    constexpr int32_t D=5120,EX=128,CAP=SMALL_DISPATCH_BATCH*Q*3;
     TPipe pipe;TBuf<TPosition::VECCALC> bi,bp,bx,be,bv,bw,bc;
     pipe.InitBuffer(bi,((CAP*8+31)/32)*32);
     pipe.InitBuffer(bp,((CAP*4+31)/32)*32);
@@ -930,7 +971,7 @@ extern "C" __global__ __aicore__ void ds_dispatch_kernel(
 extern "C" int dec_ds_dispatch(void* stream,const void* x,const void* ids,
     const void* probability,void* rows,void* sorted_probability,void* inverse,
     void* ends,uint32_t batch){
-    if(!stream||!batch||batch>MAX_BATCH)return -1;
+    if(!stream||!batch||batch>MAX_ROW_BATCH)return -1;
     const void* ptrs[]={x,ids,probability,rows,sorted_probability,inverse,ends};
     uint64_t tokens=batch*Q,pairs=tokens*3;
     uint64_t sizes[]={tokens*5120*2,pairs*8,pairs*4,pairs*5120*2,pairs*4,pairs*8,128*8};
@@ -938,6 +979,11 @@ extern "C" int dec_ds_dispatch(void* stream,const void* x,const void* ids,
     for(int i=3;i<7;++i)for(int j=0;j<i;++j)
         if(overlap(ptrs[i],sizes[i],ptrs[j],sizes[j]))return -1;
     uint32_t blocks=blocks_for(uint32_t(pairs));
+    if(batch>SMALL_DISPATCH_BATCH){
+        moe_group_large<<<1,nullptr,stream>>>((uint8_t*)ids,(uint8_t*)probability,(uint8_t*)sorted_probability,
+            (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),128);
+        moe_scatter_large<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)inverse,(uint8_t*)rows,uint32_t(pairs),3,blocks);return 0;
+    }
     ds_dispatch_kernel<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)ids,
         (uint8_t*)probability,(uint8_t*)rows,(uint8_t*)sorted_probability,
         (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),blocks);return 0;
@@ -979,7 +1025,7 @@ extern "C" __global__ __aicore__ void decode_ds_routed_act_bf16_kernel(
 }
 extern "C" int dec_ds_routed_act(void* stream,const void* hidden,const void* probability,
                                void* out,uint32_t batch){
-    if(!stream||!batch||batch>MAX_BATCH||!aligned(hidden)||!aligned(probability)||!aligned(out))return -1;
+    if(!stream||!batch||batch>MAX_ROW_BATCH||!aligned(hidden)||!aligned(probability)||!aligned(out))return -1;
     uint64_t rows=uint64_t(batch)*Q*3;
     if(overlap(out,rows*288*2,hidden,rows*576*2)||
        overlap(out,rows*288*2,probability,rows*4))return -1;
@@ -1020,7 +1066,7 @@ extern "C" __global__ __aicore__ void ds_combine_kernel(
 }
 extern "C" int dec_ds_combine(void* stream,const void* values,const void* inverse,
                                    void* out,uint32_t batch){
-    if(!stream||!batch||batch>MAX_BATCH||!aligned(values)||!aligned(inverse)||!aligned(out))return -1;
+    if(!stream||!batch||batch>MAX_ROW_BATCH||!aligned(values)||!aligned(inverse)||!aligned(out))return -1;
     uint64_t tokens=uint64_t(batch)*Q;
     if(overlap(out,tokens*5120*4,values,tokens*3*5120*2)||
        overlap(out,tokens*5120*4,inverse,tokens*3*8))return -1;

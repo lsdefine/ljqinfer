@@ -541,12 +541,12 @@ __global__ __aicore__ void validate(GM_ADDR R,GM_ADDR P,GM_ADDR T,GM_ADDR C,
  uint32_t B,uint32_t S,uint32_t pages,uint32_t mp,uint32_t pt,uint32_t limit,uint32_t sources){
  if(GetBlockIdx()!=0)return;
  TPipe pipe;TBuf<TPosition::VECCALC> mb,pb,tb;
- pipe.InitBuffer(mb,4*64);pipe.InitBuffer(pb,32);pipe.InitBuffer(tb,256*8);
+ pipe.InitBuffer(mb,B*64);pipe.InitBuffer(pb,32);pipe.InitBuffer(tb,256*8);
  auto m=mb.Get<int64_t>();auto pos=pb.Get<int32_t>();auto tmp=tb.Get<int64_t>();
  read_meta(m,R,B*M);
  GlobalTensor<int32_t> pg;pg.SetGlobalBuffer((__gm__ int32_t*)P);
  GlobalTensor<int64_t> table,out;table.SetGlobalBuffer((__gm__ int64_t*)T);out.SetGlobalBuffer((__gm__ int64_t*)C);
- int64_t err=0,ids[8],owners[8];uint32_t used=0;
+ int64_t err=0,ids[16],owners[16];uint32_t used=0;
  for(uint32_t b=0;b<B&&!err;b++){
   uint32_t off=b*M;int64_t active=m.GetValue(off+4),slot=m.GetValue(off),start=m.GetValue(off+1),n=m.GetValue(off+2);
   if(m.GetValue(off+5)){err=105;break;}
@@ -592,7 +592,7 @@ __global__ __aicore__ void apply(GM_ADDR C,GM_ADDR D,GM_ADDR T,uint32_t B,uint32
  uint32_t mp,uint32_t pt,uint32_t ring,uint32_t pad,uint32_t blocks){
  if(GetBlockIdx()>=blocks)return;
  TPipe pipe;TBuf<TPosition::VECCALC> mb,db,tb,rb;
- pipe.InitBuffer(mb,4*64);pipe.InitBuffer(db,96);pipe.InitBuffer(tb,32);pipe.InitBuffer(rb,2048);
+ pipe.InitBuffer(mb,B*64);pipe.InitBuffer(db,96);pipe.InitBuffer(tb,32);pipe.InitBuffer(rb,2048);
  auto m=mb.Get<int64_t>(),d=db.Get<int64_t>(),tmp=tb.Get<int64_t>();
  read_meta(m,C,B*M);if(m.GetValue(5))return;
  GlobalTensor<int64_t> desc,table;desc.SetGlobalBuffer((__gm__ int64_t*)D);table.SetGlobalBuffer((__gm__ int64_t*)T);
@@ -624,7 +624,7 @@ __global__ __aicore__ void apply(GM_ADDR C,GM_ADDR D,GM_ADDR T,uint32_t B,uint32
 }
 __global__ __aicore__ void publish(GM_ADDR C,GM_ADDR P,uint32_t B){
  if(GetBlockIdx()!=0)return;
- TPipe pipe;TBuf<TPosition::VECCALC> mb,pb;pipe.InitBuffer(mb,4*64);pipe.InitBuffer(pb,32);
+ TPipe pipe;TBuf<TPosition::VECCALC> mb,pb;pipe.InitBuffer(mb,B*64);pipe.InitBuffer(pb,32);
  auto m=mb.Get<int64_t>();auto pos=pb.Get<int32_t>();read_meta(m,C,B*M);
  if(m.GetValue(5))return;
  GlobalTensor<int32_t> pg;pg.SetGlobalBuffer((__gm__ int32_t*)P);
@@ -640,7 +640,7 @@ extern "C" int dec_commit_prefix(void* stream,void* result,void* pos,void* table
  void* descriptors,void* checked,uint32_t batch,uint32_t slots,uint32_t pages,
  uint32_t maxpages,uint32_t page_tokens,uint32_t ring,uint32_t pad,uint32_t max_seq,
  uint32_t windows,uint32_t sources){
- if(!stream||!batch||batch>4||slots<batch||!pages||!maxpages||page_tokens<Q||page_tokens%2||
+ if(!stream||!batch||batch>8||slots<batch||!pages||!maxpages||page_tokens<Q||page_tokens%2||
     ring<144||pad<16||uint64_t(ring)+pad>UINT32_MAX||!max_seq||max_seq>INT32_MAX||
     maxpages!=(uint64_t(max_seq)+page_tokens-1)/page_tokens||windows>43||sources>4||!windows)return -1;
  void* p[]={result,pos,table,descriptors,checked};
@@ -659,7 +659,7 @@ extern "C" int dec_commit_prefix(void* stream,void* result,void* pos,void* table
 // Draft chain uses only row b*6+step. Compact partial/pair outputs.
 extern "C" int dec_draft_greedy_local(void* stream,void* logits,void* partial,
     void* pair,uint32_t batch,uint32_t rank,uint32_t step){
- if(!stream||!batch||batch>4||rank>=GWORLD||step>=5)return -1;
+ if(!stream||!batch||batch>8||rank>=GWORLD||step>=5)return -1;
  void* p[]={logits,partial,pair};
  uint64_t n[]={uint64_t(batch)*Q*GV*4,uint64_t(batch)*GSPLIT*GLANES*4,uint64_t(batch)*2*4};
  int rc=greedy_ranges(p,n,3);if(rc)return rc;
@@ -673,7 +673,7 @@ extern "C" int dec_draft_greedy_local(void* stream,void* logits,void* partial,
 extern "C" int dec_draft_greedy_tp8(void* stream,void* logits,void* partial,void* pair,
     void* gathered,void* greedy,void* comm,DecodeAllGather all_gather,
     uint32_t batch,uint32_t rank,uint32_t world,uint32_t step){
- if(!stream||!comm||!all_gather||!batch||batch>4||rank>=GWORLD||world!=GWORLD||step>=5)return -1;
+ if(!stream||!comm||!all_gather||!batch||batch>8||rank>=GWORLD||world!=GWORLD||step>=5)return -1;
  uint64_t rows=batch;void* p[]={logits,partial,pair,gathered,greedy};
  uint64_t n[]={rows*Q*GV*4,rows*GSPLIT*GLANES*4,rows*2*4,rows*GWORLD*2*4,rows*Q*8};
  int rc=greedy_ranges(p,n,5);if(rc)return rc;

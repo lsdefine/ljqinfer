@@ -38,17 +38,20 @@ class VendorSelect:
 
     def __init__(self, *, bank, table, slots, start, pending, batch,
                  heads_local=4, world=8, dim=128, rows=6, block=128,
-                 sparse_count=512, hccl_library=None, hccl_comm=0, device=None, ratio=1):
+                 sparse_count=512, hccl_library=None, hccl_comm=0, device=None, ratio=1, scratch_pages=1):
         if ratio not in (1, 2):
             raise ValueError("selection compression ratio must be one or two")
         self.ratio = ratio
         rpp, width = bank.shape[1], bank.shape[2]
         if width != dim or rpp % block:
             raise ValueError('vendor selection needs block aligned pages of index rows')
-        if not 0 < batch <= 4 or rows != 6 or table.ndim != 2:
-            raise ValueError('vendor selection needs B1..B4 with six query rows')
-        if bank.shape[0] <= int(table.max().item()):
-            raise ValueError('vendor selection needs one page past the page table')
+        if not 0 < batch <= 8 or rows != 6 or table.ndim != 2:
+            raise ValueError('vendor selection needs B1..B8 with six query rows')
+        # Caller excludes the trailing scratch pages from the live page allocator.
+        if (type(scratch_pages) is not int or not 1 <= scratch_pages < bank.shape[0]
+                or scratch_pages * (rpp // block) < 2 * batch
+                or int(table.max().item()) >= bank.shape[0] - scratch_pages):
+            raise ValueError('insufficient or overlapping reserved selector scratch pages')
         dev = device or bank.device
         self.bank, self.table, self.slots, self.start = bank, table, slots, start
         self.pending, self.batch, self.rows, self.block = pending, batch, rows, block
@@ -58,8 +61,8 @@ class VendorSelect:
         self.key = bank.view(-1, block, 1, dim)
         self.bpp = rpp // block
         self.blocks_per_slot = table.shape[1] * self.bpp
-        # The reserved page is the last one; two scratch blocks per sequence.
-        self.scratch = (bank.shape[0] - 1) * self.bpp
+        # Reserved pages are at the end; two scratch blocks per sequence.
+        self.scratch = (bank.shape[0] - scratch_pages) * self.bpp
         self.total_blocks = bank.shape[0] * self.bpp
         self.bank_pages = bank.shape[0]
         self.block_table = torch.zeros(batch, self.blocks_per_slot,

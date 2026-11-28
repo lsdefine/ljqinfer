@@ -72,14 +72,15 @@ class VendorSelectTest(unittest.TestCase):
         self.plans.append(plan)
         return plan
 
-    def make_selector(self, ratio, batch, capacity=131072):
+    def make_selector(self, ratio, batch, capacity=131072, scratch_pages=None):
         page_tokens, dim = 2048, 128
         columns = capacity // page_tokens
         rpp = page_tokens // ratio
         table = torch.arange(batch * columns).reshape(batch, columns).flip(1)
         # Encode physical addresses exactly in BF16 so neighboring rows and
         # pages remain distinguishable even with a 1M-token capacity.
-        bank = torch.zeros(batch * columns + 1, rpp, dim, dtype=torch.bfloat16)
+        scratch_pages = scratch_pages or ((2 * batch * 128 + rpp - 1) // rpp)
+        bank = torch.zeros(batch * columns + scratch_pages, rpp, dim, dtype=torch.bfloat16)
         page = torch.arange(bank.shape[0])[:, None]
         lane = torch.arange(rpp)[None, :]
         bank[:, :, 0] = page // 128
@@ -91,7 +92,7 @@ class VendorSelectTest(unittest.TestCase):
         starts = torch.zeros(batch, dtype=torch.int64)
         slots = torch.arange(batch).flip(0)
         obj = self.select(bank=bank, table=table, slots=slots, start=starts,
-                          pending=pending, batch=batch, ratio=ratio,
+                          pending=pending, batch=batch, ratio=ratio, scratch_pages=scratch_pages,
                           world=1, heads_local=4, sparse_count=8, device='cpu')
         self.addCleanup(obj.close)
         return obj
@@ -99,7 +100,7 @@ class VendorSelectTest(unittest.TestCase):
     def check_positions(self, ratio, batch, capacity, positions):
         obj = self.make_selector(ratio, batch, capacity)
         base_table = obj.table.clone()
-        committed = obj.bank[:-1].clone()
+        committed = obj.bank[:obj.scratch // obj.bpp].clone()
         addresses = [tuple(x.data_ptr() for x in p.operands) +
                      (p.indices.data_ptr(),) for p in [obj.plan]]
         iq = torch.arange(batch * 6 * 4 * 128, dtype=torch.float32)
@@ -151,7 +152,7 @@ class VendorSelectTest(unittest.TestCase):
                             expected = committed[page, logical % rpp]
                         self.assertTrue(torch.equal(actual, expected),
                                         f'wrong key at batch={b}, row={logical}')
-        self.assertTrue(torch.equal(obj.bank[:-1], committed), 'committed history was modified')
+        self.assertTrue(torch.equal(obj.bank[:obj.scratch // obj.bpp], committed), 'committed history was modified')
 
     def test_128k_coordinates_and_dispatch(self):
         positions = (0, 1, 126, 127, 128, 129, 254, 255, 256, 257,
@@ -159,6 +160,13 @@ class VendorSelectTest(unittest.TestCase):
         for ratio in (1, 2):
             for batch in (1, 4):
                 self.check_positions(ratio, batch, 131072, positions)
+
+    def test_large_batch_scratch(self):
+        for ratio in (1, 2):
+            for batch in (5, 8):
+                self.check_positions(ratio, batch, 8192, (0, 255, 2046, 8186))
+        with self.assertRaisesRegex(ValueError, 'scratch pages'):
+            self.make_selector(2, 8, 8192, scratch_pages=1)
 
     def test_default_1m_capacity(self):
         # A larger bank can hide the crash without fixing wrong row placement.

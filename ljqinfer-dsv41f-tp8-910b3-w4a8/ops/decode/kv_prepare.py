@@ -1,7 +1,7 @@
 """Fixed-Q6 KV normalization, rotary embedding and simulated FP8 QDQ.
 
 Caller owns contiguous NPU storage: x/out BF16 [B*6,512], weight FP32
-[512], freqs FP32 [B*6,64], B=1..4. x may alias out. Both original BF16
+[512], freqs FP32 [B*6,64], B=1..128. x may alias out. Both original BF16
 rounding boundaries and QDQ signed zero are preserved. No allocation,
 collective or synchronization; submit through the current-stream task queue.
 """

@@ -5,7 +5,7 @@
 using namespace AscendC;
 KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 namespace {
-constexpr uint32_t Q=6, MAX_BATCH=4, MAX_N=512, MAX_BLOCKS=40;
+constexpr uint32_t Q=6, MAX_BATCH=128, MAX_N=512, MAX_BLOCKS=40;
 inline bool aligned(const void* p) { return p && !(uintptr_t(p)&31); }
 inline bool overlap(const void* a, uint64_t an, const void* b, uint64_t bn) {
     uintptr_t x=uintptr_t(a), y=uintptr_t(b);

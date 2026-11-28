@@ -167,11 +167,14 @@ class RestoreWorkspace:
 
 
 def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
-                      group=None, workspace):
+                      group=None, fabric=None, workspace):
     """Restore through a startup-owned bounded staging area on every rank."""
     if pool.pos[slot] != 0:
         raise ValueError('restore requires an empty destination position')
     head = torch.zeros(2, dtype=torch.int64)
+    root = 0 if group is None else dist.get_global_rank(group, 0)
+    # `group` carries host counts over Gloo, `fabric` moves payload on device.
+    fabric_root = 0 if fabric is None else dist.get_global_rank(fabric, 0)
     spans = ()
     if rank == 0:
         _check(cache, pool, slot)
@@ -179,7 +182,7 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
         spans = tuple(cache.spans(lease)) if lease.ids else ()
         head[0], head[1] = lease.token_count, len(spans)
     if world > 1:
-        dist.broadcast(head, 0, group=group)     # gloo: host counts
+        dist.broadcast(head, root, group=group)  # gloo: host counts
     hit, n_spans = int(head[0]), int(head[1])
     if hit == 0:
         return 0
@@ -190,7 +193,7 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
         for j, (_, start, end) in enumerate(spans):
             edges[j, 0], edges[j, 1] = start, end
     if world > 1:
-        dist.broadcast(edges, 0, group=group)
+        dist.broadcast(edges, root, group=group)
     bounds = edges.tolist()
     pool.ensure(slot, hit)
     for j, (start, end) in enumerate(bounds):
@@ -211,7 +214,7 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
                     raise ValueError('packed payload contradicts pool geometry')
                 packet.copy_(workspace.host[:size], non_blocking=False)
             if world > 1:
-                dist.broadcast(packet, 0)
+                dist.broadcast(packet, fabric_root, group=fabric)
             if unpack_into(pool, slot, [(left, right)], packet) != size:
                 raise ValueError('unpacked payload contradicts pool geometry')
     pool.mark_cold(slot, hit)

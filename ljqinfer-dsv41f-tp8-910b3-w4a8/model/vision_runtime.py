@@ -15,39 +15,40 @@ from safetensors import safe_open
 
 from model.vision import ViT, Aligner
 
-VISION_OVERRIDE = '/data/models/DeepSeek-V4.1-Flash-w4a8-Ascend/vision-00001-of-00001.safetensors'
+VISION_SHARD = 'vision-00001-of-00001.safetensors'
 
 
 class RowLinear(nn.Module):
-    def __init__(self, weight, bias):
+    def __init__(self, weight, bias, group=None):
         super().__init__()
         self.weight = nn.Parameter(weight, requires_grad=False)
         self.bias = None if bias is None else nn.Parameter(bias, requires_grad=False)
+        # The shard reduces inside its own host; a PD world spans two hosts.
+        self.group = group
 
     def forward(self, x):
         out = F.linear(x, self.weight)
-        dist.all_reduce(out)
+        dist.all_reduce(out, group=self.group)
         return out if self.bias is None else out + self.bias
 
 
-def load_vision(root, device, world=8, rank=0):
+def load_vision(root, device, world=8, rank=0, group=None):
     root = Path(root)
-    args = SimpleNamespace(**json.loads((root/'inference/config.json').read_text()))
+    config = json.loads((root/'config.json').read_text())
+    vc = config['vision_config']
+    args = SimpleNamespace(
+        dim=config['text_config']['hidden_size'],
+        vision_n_layers=vc['num_hidden_layers'], vision_dim=vc['hidden_size'],
+        vision_n_heads=vc['num_attention_heads'], vision_inter_dim=vc['intermediate_size'],
+        vision_patch_size=vc['patch_size'], vision_downsample_ratio=vc['downsample_ratio'],
+        vision_rope_theta=vc['rope_theta'],
+    )
     with torch.device('meta'):
         vision, aligner = ViT(args), Aligner(args)
-    mapping = json.loads((root/'model.safetensors.index.json').read_text())['weight_map']
-    # The quantised pack ships its own vision shard; its aligner/delimiters differ from
-    # the bf16 release and must match the LLM weights actually loaded by the engine.
-    override = Path(VISION_OVERRIDE) if VISION_OVERRIDE else None
-    okeys = set()
-    if override is not None and override.exists():
-        with safe_open(override, framework='pt', device='cpu') as f:
-            okeys = set(f.keys())
+    # Keep vision, aligner and image delimiters tied to the same quantized checkpoint.
+    # Missing tensors fail closed; never fall back to a previous model's weights.
     def get(name):
-        if name in okeys:
-            with safe_open(override, framework='pt', device='cpu') as f:
-                return f.get_tensor(name)
-        with safe_open(root/mapping[name], framework='pt', device='cpu') as f:
+        with safe_open(root/VISION_SHARD, framework='pt', device='cpu') as f:
             return f.get_tensor(name)
     def bind(module, prefix):
         # Load each module directly in its final layout; never allocate a full tower on GPU.
@@ -70,7 +71,7 @@ def load_vision(root, device, world=8, rank=0):
             b = None if b is None else b.to(device=device, dtype=torch.bfloat16)
             if world > 1 and row:
                 parent, _, leaf = name.rpartition('.')
-                setattr(module.get_submodule(parent), leaf, RowLinear(w,b))
+                setattr(module.get_submodule(parent), leaf, RowLinear(w,b,group))
             else:
                 child.weight = nn.Parameter(w, requires_grad=False)
                 child.bias = None if b is None else nn.Parameter(b, requires_grad=False)

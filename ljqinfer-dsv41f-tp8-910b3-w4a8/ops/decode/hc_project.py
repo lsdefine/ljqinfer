@@ -10,8 +10,8 @@ class HCProject:
         rows = x.shape[0]
         expected = ((rows,20480),(24,20480),(rows,24),(rows,))
         self.storage = (x,weight,z,stats)
-        if rows not in (6,12,18,24) or not math.isfinite(eps) or not 0 < eps <= 3.402823466e38:
-            raise ValueError('Q6 B1..4 and finite positive epsilon required')
+        if (rows % 6 or not 6 <= rows <= 768) or not math.isfinite(eps) or not 0 < eps <= 3.402823466e38:
+            raise ValueError('Q6 B1..128 and finite positive epsilon required')
         for i,(t,shape) in enumerate(zip(self.storage,expected)):
             if (tuple(t.shape)!=shape or t.dtype!=(torch.bfloat16 if i==0 else torch.float32)
                 or t.device!=x.device or t.device.type!='npu' or not t.is_contiguous() or t.data_ptr()%32):

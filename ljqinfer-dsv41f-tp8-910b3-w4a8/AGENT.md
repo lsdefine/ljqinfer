@@ -3,7 +3,7 @@
 ## 目标与基线
 - 目标仓：`/data/ljqinfer_dsv41f_tp8`，prefill 基线提交：`8cdca784`。
 - 参考仓：`S:/ljqinfer_dsv41f_tp8`（node09 同名引擎）。
-- 最小执行单元 B1Q6，支持 B1Q6～B4Q6；B8 通过集中容量常量调整、重新预分配和捕图扩展，不重写算法路径。扩容前必须重算显存预算。
+- 最小执行单元 B1Q6，默认 B8：容量由 decode_worker 顶部集中常量声明（POOL_TOKENS/SLOTS/MAX_SEQ/DECODE_BATCHES=(1,2,4,8)），无环境变量或运行时开关；预捕获 B1/B2/B4/B8 图，不重写算法路径。改容量前必须重算显存预算。
 - B1Q6 稳态完整 decode 轮分三档：简单目标 <40ms、普通目标 34ms、困难目标 25ms。本轮先完成简单目标，40ms 不是最终目标。计时包含：包含 Engram 准备、target verify、接受判定/提交、draft 与必要同步；不以单图耗时或除以 Q 后的数字替代。
 - prefill 已阶段性可用，本轮不重开短输入跨桶差异排查；保留现有缓存恢复与 replay128 语义。
 

@@ -12,14 +12,14 @@ LOGS=/data/logs
 ENGINE_LOG=$LOGS/engine_serve.log
 FRONT_LOG=$LOGS/api_front.log
 ENGINE_URL=http://127.0.0.1:62001/health
-FRONT_PORT=8000
+FRONT_PORT=8001
 
 start_engine() {
   mkdir -p "$LOGS"
   cd "$ROOT" || exit 1
   TASK_QUEUE_ENABLE=${LJQ_TQE:-1} OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 PYTHONPATH="$ROOT" \
     setsid nohup torchrun --nproc_per_node=8 --master_port=29571 \
-    -m strategy.decode_worker > "$ENGINE_LOG" 2>&1 < /dev/null &
+    -m strategy.decode_worker --role solo > "$ENGINE_LOG" 2>&1 < /dev/null &
   echo "engine launching, log: $ENGINE_LOG"
   for _ in $(seq 1 60); do
     sleep 5

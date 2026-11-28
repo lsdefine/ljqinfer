@@ -3,6 +3,7 @@
 Mirrors the S-side strategy.decode_worker boundary: this module owns Engine
 and build(); NativeDecode owns the single target/NativeDSpark execution path.
 """
+import os
 import queue
 import threading
 from math import lcm
@@ -14,13 +15,24 @@ from model.capacity import allocate_past
 from model.thinking import ThinkingBudget, validate_budget
 
 
+# Fixed deployment geometry: 8K chunks, 1M context, 1.5M-token physical KV pool.
+CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f_tp8/wcache_1017_nz_v3'
+MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+RANKS_PER_NODE = 8          # one TP8 engine instance per host
+POOL_TOKENS, SLOTS, MAX_SEQ = 3 << 19, 8, 1 << 20
+CHUNK, REPLAY, MAX_BATCH = 8192, 128, SLOTS
+DECODE_BATCHES = (1, 2, 4, 8)
+COLD_NAMESPACE = 'dsv41f-1017-w4a8-tp8'
+COLD_CACHE_BYTES = 50 << 30
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     cache_root: str
     rank: int
-    pool_tokens: int = 2097152
-    slots: int = 4
-    max_seq: int = 1048576
+    pool_tokens: int = POOL_TOKENS
+    slots: int = SLOTS
+    max_seq: int = MAX_SEQ
     snapshot_root: str | None = None
 
 
@@ -29,6 +41,9 @@ class Engine:
         if config.rank not in range(8):
             raise ValueError('TP8 rank required')
         self.config = config
+        # Device-side TP group: the torchrun world may span two PD hosts, so
+        # every collective names this shard explicitly instead of the world.
+        self.tp = None
         self.weights = self.past = None
 
     def load(self, *, verify_copy=False):
@@ -217,6 +232,7 @@ class Engine:
         hit = restore_prefix_tp(cache, past, row.slot, lease, rank=self.rank,
                                 world=dist.get_world_size(group=self.ctrl),
                                 device=self.weights.device, group=self.ctrl,
+                                fabric=self.tp,
                                 workspace=self.restore_workspace)
         if not hit:
             return 0
@@ -277,10 +293,10 @@ class Engine:
         dec = self._bound_decode(self.past)
         if getattr(self, 'rows', None) is not None:
             raise RuntimeError('scheduler already bound')
-        if (dec.state != 'idle' or self.past.n_slots < 4
+        if (dec.state != 'idle' or self.past.n_slots < max(dec.plans)
                 or any(b not in dec.plans or any(getattr(dec.plans[b], g) is None
                        for g in ('graph', 'seed_graph', 'draft_graph'))
-                       for b in range(1, 5))):
+                       for b in dec.plans)):
             raise RuntimeError('capture B1..B4 before attaching the scheduler')
         if (ctrl is None or str(dist.get_backend(ctrl)).lower() != 'gloo'
                 or dist.get_world_size(ctrl) != 8
@@ -293,11 +309,17 @@ class Engine:
         if type(eos_id) is not int or not 0 <= eos_id < 129280:
             raise ValueError('valid EOS token required')
         self.rank, self.ctrl, self.chunk = self.config.rank, ctrl, chunk
-        self.eos_id, self.max_batch = eos_id, 4
+        # Group-local rank zero: a subgroup broadcast still names a global rank.
+        self.ctrl_root = dist.get_global_rank(ctrl, 0)
+        self.eos_id, self.max_batch = eos_id, max(dec.plans)
         # Per-request logical capacity; physical pages are reserved at admission.
         self.row_cap = min(self.past.max_seq, self.compute.capacity, dec.capacity,
                            self.past.pt.n_pages * self.past.page_tokens)
         self.reservations = {}
+        # Hand-offs posted on the fabric but not yet landed.  A row lives here
+        # instead of in ``rows`` precisely so that stepping cannot see it.
+        self.inflight = {}
+        self.outbound = {}
         if self.row_cap <= 7:
             raise ValueError('no Q6 headroom')
         self.hdr = torch.zeros(HEAD + self.max_batch, dtype=torch.int64)
@@ -418,6 +440,9 @@ class Engine:
         starts = [past.pos[s] for s in slots]
         if any(n + Q > self.row_cap for n in starts):
             raise RequestTooLong('Q6 exceeds reserved row capacity')
+        if len(rows) not in dec.plans and not (len(rows) == 3 and 4 in dec.plans):
+            width = max(k for k in dec.plans if k < len(rows))
+            return self.step_rows(rows[:width]) + self.step_rows(rows[width:])
         try:
             for slot, start in zip(slots, starts):
                 past.ensure(slot, start + Q)
@@ -429,7 +454,7 @@ class Engine:
                              thinking=[r.thinking for r in rows])
             # begin has already synchronized NativeDSpark's startup D2H buffer.
             # Token zero is the previously emitted anchor, NOT a new output.
-            proposals = plan.host['tokens'].numpy().tolist()
+            proposals = plan.host['tokens'][:len(rows)].numpy().tolist()
             dec.verify()
             dec.commit()
             receipts = dec.finish()
@@ -490,7 +515,7 @@ class Engine:
                 image = images[i]
                 meta.numpy()[:] = (image['start'], image['length'], *image['grid'],
                                    *image['llm_grid'], *image['patches'].shape)
-            dist.broadcast(meta, 0, group=self.ctrl)
+            dist.broadcast(meta, self.ctrl_root, group=self.ctrl)
             start, length, gh, gw, lh, lw, rows, cols = meta.tolist()
             if (rows != gh*gw or cols != 588 or rows > vision.max_patches or
                     offset + length > vision.outputs.shape[1]):
@@ -498,7 +523,7 @@ class Engine:
             patches = vision.patch_host[:rows]
             if self.rank == 0:
                 patches.copy_(torch.from_numpy(images[i]['patches']))
-            dist.broadcast(patches, 0, group=self.ctrl)
+            dist.broadcast(patches, self.ctrl_root, group=self.ctrl)
             device_patches = vision.patch_device[:rows]
             device_patches.copy_(patches)
             image = dict(start=start, length=length, grid=(gh,gw), llm_grid=(lh,lw))
@@ -508,7 +533,7 @@ class Engine:
             offset += length
         self.pending_spans = spans
 
-    def command(self, op=None, arg=0, ids=(), temp_milli=0, *, tokens=None, images=None, thinking_budget_tokens=0):
+    def command(self, op=None, arg=0, ids=(), temp_milli=0, *, tokens=None, images=None, thinking_budget_tokens=0, meta=None):
         """One header collective, followed by the operation's ordered payload/work."""
         import torch.distributed as dist
         ts = time.perf_counter()
@@ -519,7 +544,7 @@ class Engine:
             self.hdr[:HEAD] = self.hdr.new_tensor((op, arg, len(ids), temp_milli, thinking_budget_tokens))
             for i, rid in enumerate(ids):
                 self.hdr[HEAD+i] = rid
-        dist.broadcast(self.hdr, 0, group=self.ctrl)
+        dist.broadcast(self.hdr, self.ctrl_root, group=self.ctrl)
         te = time.perf_counter()
         op, arg, n, temp_milli, budget = self.hdr[:HEAD].tolist()
         if not 0 <= n <= self.max_batch:
@@ -532,26 +557,323 @@ class Engine:
         if op == OP_IMAGE:
             return self.exchange_images(arg, images)
         if op == OP_OPEN:
+            # A row id can come back round, and the row it names is still
+            # here until its closure has finished crossing.
+            self.settle_outbound()
             if n != 1 or not 0 < arg < self.row_cap or ids[0] in self.rows:
                 raise RuntimeError('invalid OPEN header')
             buf = self.prompt_buf[:arg]
             if tokens is not None:
                 buf.numpy()[:] = tokens
-            dist.broadcast(buf, 0, group=self.ctrl)
+            dist.broadcast(buf, self.ctrl_root, group=self.ctrl)
             row = self.open_row(buf.tolist(), temp=temp_milli/1000.0,
                                 thinking_budget_tokens=budget)
             self.rows[ids[0]] = row
             return row
+        if op == OP_RECV:
+            if n:
+                raise RuntimeError('invalid RECV header')
+            return self.receive_row(arg)
+        if op == OP_ADOPT:
+            if n != 1:
+                raise RuntimeError('invalid ADOPT header')
+            return self.adopt_row(ids[0], arg, temp=temp_milli/1000.0,
+                                  thinking_budget_tokens=budget, meta=meta)
+        if op == OP_ARRIVE:
+            if len(set(ids)) != len(ids):
+                raise RuntimeError('invalid ARRIVE header')
+            return self.arrive_rows(ids)
         if len(set(ids)) != len(ids) or any(i not in self.rows for i in ids):
             raise RuntimeError('invalid live row IDs')
+        if op == OP_SEND:
+            if n != 1:
+                raise RuntimeError('invalid SEND header')
+            return self.send_row(ids[0], arg)
         if op == OP_STEP:
+            self.settle_outbound()
             return self.step_rows([self.rows[rid] for rid in ids])
+        if op == OP_MIGRATE:
+            if n != 1:
+                raise RuntimeError('invalid MIGRATE header')
+            return self.migrate_row(self.rows[ids[0]])
         if op != OP_CLOSE:
             raise RuntimeError('unknown control opcode')
         for rid in ids:
             self.close_row(self.rows[rid])
             del self.rows[rid]
             self.reservations.pop(rid, None)
+
+    def migrate_row(self, row):
+        """Rehearse PD disaggregation: move one live row through its closure.
+
+        The closure is exported first, then the destination slot is allocated
+        while the source slot is still intact -- the way a remote receiver
+        would hold both ends -- and only after the closure is installed is the
+        source handed back.  Nothing but the closure, the draft receipt and the
+        CPU-side Row crosses the gap, so the same call shape survives the split
+        into separate prefill and decode processes.
+        """
+        dec, past = self._bound_decode(self.past), self.past
+        closure = past.export_closure(row.slot)
+        draft = dec.export_draft(row.slot)
+        source, dest = row.slot, past.alloc()
+        if dest == source:
+            raise RuntimeError('a migration needs a second free slot')
+        past.import_closure(dest, closure)
+        past.ensure(dest, past.pos[dest]+Q)
+        dec.import_draft(dest, draft)
+        dec.release(source)
+        past.release(source)
+        row.slot = dest
+        return dest
+
+    def peer_rank(self, node):
+        """The rank on another host that mirrors this rank's shard.
+
+        A hand-off names the peer *host*, never a rank: which shard a row's
+        tensors belong to is fixed by the weights, so only the machine may
+        change.  Every rank therefore derives its own counterpart, and the
+        header stays the same on all of them.
+        """
+        import torch.distributed as dist
+        me = dist.get_rank()
+        if type(node) is not int or node < 0 or node == self.host_index:
+            raise RuntimeError('invalid hand-off peer host %r' % (node,))
+        # The counterpart is the same lane on the other machine.  Its number
+        # is meaningful inside that machine's own world, so it names a lane
+        # here rather than a rank in a world this process shares with it.
+        return me % RANKS_PER_NODE
+
+    def send_row(self, rid, node):
+        """Hand one live row to the host that decodes it next.
+
+        A receiver needs the closure and the draft receipt and nothing else,
+        so both travel as one payload: the fabric call is shaped by the
+        tensors it finds and learns nothing of either structure, which is why
+        the closure may grow a field without the transfer module noticing.
+        The slot is handed back only after the last byte is on the wire.
+        """
+        from strategy import transfer
+        self.settle_outbound()
+        peer = self.peer_rank(node)
+        row = self.rows[rid]
+        payload = {'closure': self.past.export_closure(row.slot),
+                   'draft': self._bound_decode(self.past).export_draft(row.slot)}
+        marks = transfer.fingerprint(payload)
+        wire = time.perf_counter()
+        oob = getattr(self, 'oob', None)
+        if oob is None:
+            skeleton, body = transfer.send_closure(payload, peer)
+            self.close_row(row)
+            del self.rows[rid]
+            self.reservations.pop(rid, None)
+        else:
+            skeleton, body, event, keep = transfer.post_closure(
+                payload, peer, wire=oob.pair)
+            self.outbound[rid] = (row, event, keep)
+        wire = time.perf_counter()-wire
+        return dict(peer=peer, skeleton_bytes=skeleton, tensor_bytes=body,
+                    marks=marks, wire_seconds=wire)
+
+    def settle_outbound(self):
+        """Give back the slots whose closures have finished crossing.
+
+        Posting a closure returns before its bytes leave, so the slot it came
+        from cannot be reused yet -- the fabric still reads those pages.  The
+        wait happens here, at the start of the next operation, by which time
+        the stream has long since drained and the wait costs nothing.
+
+        Every rank settles the same rows at the same point for the same
+        reason: asking the marker whether it fired would answer differently
+        on each one, and a slot that is free on one rank and busy on another
+        is a worse failure than a slow hand-off.
+        """
+        if not self.outbound:
+            return
+        for rid in sorted(self.outbound):
+            row, event, keep = self.outbound[rid]
+            event.synchronize()
+            del keep
+            self.close_row(row)
+            self.rows.pop(rid, None)
+            self.reservations.pop(rid, None)
+        self.outbound.clear()
+
+    def receive_row(self, node):
+        """Install a row another host handed over, into a slot of our own.
+
+        Installation is the local migration path verbatim -- that is the whole
+        claim of the closure: which slot it lands in is this engine's private
+        business and no coordinate of the sender survives the trip.  The row's
+        CPU-side bookkeeping is the control plane's to deliver, so this half
+        returns a receipt and leaves the slot unpublished.
+        """
+        from strategy import transfer
+        dec = self._bound_decode(self.past)
+        peer = self.peer_rank(node)
+        wire = time.perf_counter()
+        oob = getattr(self, 'oob', None)
+        payload = transfer.recv_closure(
+            peer, self.weights.device, wire=oob.pair if oob else None)
+        wire = time.perf_counter()-wire
+        install = time.perf_counter()
+        slot = self.past.alloc()
+        self.past.import_closure(slot, payload['closure'])
+        self.past.ensure(slot, self.past.pos[slot]+Q)
+        dec.import_draft(slot, payload['draft'])
+        install = time.perf_counter()-install
+        return dict(peer=peer, slot=slot, pos=int(self.past.pos[slot]),
+                    marks=transfer.fingerprint(payload),
+                    wire_seconds=wire, install_seconds=install,
+                    ctrl_seconds=float(self.control_seconds))
+
+    def begin_receive(self, rid, node):
+        """Post a closure's arrival without waiting for it.
+
+        The bytes land on the fabric's own stream, so all this costs the
+        decode loop is the enqueue: every rank keeps stepping the rows it
+        already holds while this one is still in flight.  Nothing is allocated
+        here -- the slot is taken only when the closure lands, so a row on the
+        wire cannot disturb a slot that is busy decoding.
+        """
+        from strategy import transfer
+        peer = self.peer_rank(node)
+        oob = getattr(self, 'oob', None)
+        rx = transfer.ClosureReceiver(peer, self.weights.device,
+                                      wire=oob.pair if oob else None)
+        self.inflight[rid] = dict(rx=rx, peer=peer, node=node,
+                                  started=time.perf_counter())
+        return peer
+
+    def landed(self, rid):
+        """Has this rank's share of the closure arrived?  Never blocks."""
+        state = self.inflight.get(rid)
+        return bool(state) and 'pending' in state and state['rx'].poll()
+
+    def arrived(self):
+        """Which in-flight rows have landed on this rank.  Rank zero asks."""
+        return [rid for rid in list(self.inflight) if self.landed(rid)]
+
+    def flight_pages(self):
+        """Pages promised to rows still on the wire.
+
+        They own no slot and no reservation yet, so only this keeps a second
+        hand-off from spending the budget the first one is already flying
+        towards.
+        """
+        return sum(state['pending']['pages'] for state in self.inflight.values()
+                   if 'pending' in state)
+
+    def finish_receive(self, rid):
+        """Install a landed closure into a slot of our own.
+
+        Installation is the local migration path verbatim -- that is the whole
+        claim of the closure: which slot it lands in is this engine's private
+        business and no coordinate of the sender survives the trip.
+        """
+        from strategy import transfer
+        state = self.inflight[rid]
+        rx = state['rx']
+        wire = time.perf_counter()
+        # Told to harvest, so the fabric is all but done: this waits out the
+        # short tail behind whichever rank finished first.
+        while not rx.poll():
+            pass
+        wire = time.perf_counter()-wire
+        payload = rx.closure
+        dec = self._bound_decode(self.past)
+        install = time.perf_counter()
+        slot = self.past.alloc()
+        self.past.import_closure(slot, payload['closure'])
+        self.past.ensure(slot, self.past.pos[slot]+Q)
+        dec.import_draft(slot, payload['draft'])
+        install = time.perf_counter()-install
+        del self.inflight[rid]
+        return dict(peer=state['peer'], slot=slot, pos=int(self.past.pos[slot]),
+                    marks=transfer.fingerprint(payload),
+                    wire_seconds=wire, install_seconds=install,
+                    ctrl_seconds=float(self.control_seconds),
+                    flight_seconds=time.perf_counter()-state['started'])
+
+    def can_adopt(self, tokens, limit, pages):
+        """Boarding check for a handed-over row: ADOPT's half of admit().
+
+        A migrated row competes for slots and KV pages with locally opened
+        ones, so the same budget decides both and the decision stays here,
+        beside the budget it spends.  The answer must be known before the
+        closure moves: once both ends are posted on the fabric there is no
+        way back, which is why this is a question and not an exception.
+        """
+        page = self.past.page_tokens
+        want = max(int(pages), (len(tokens)+limit+Q+page-1)//page)
+        return (len(self.rows)+len(self.inflight) < self.past.pt.n_slots
+                and 0 < len(tokens) and len(tokens)+Q <= self.row_cap
+                and sum(self.reservations.values())+self.flight_pages()+want
+                <= self.past.pt.n_pages)
+
+    def adopt_row(self, rid, node, *, temp=0.0, thinking_budget_tokens=0, meta=None):
+        """Publish a handed-over row: the control-plane half of receive_row.
+
+        A closure carries device state only, and every rank of this host reads
+        its own ``rows`` when stepping, so the few CPU scalars and the token
+        history must reach all eight of them.  They travel the ctrl group the
+        way OPEN's prompt does -- rank zero is the single source and no rank
+        reconstructs bookkeeping from the payload it happened to receive.
+        """
+        import torch.distributed as dist
+        if rid in self.rows:
+            raise RuntimeError('row id already live')
+        vec = self.hdr.new_zeros(ADOPT_FIELDS)
+        if meta is not None:
+            think = meta['thinking']
+            vec.copy_(self.hdr.new_tensor(
+                [len(meta['tokens']), meta['first'], meta['anchor'],
+                 meta['pages'], meta['hit'], think['budget'],
+                 int(think['active']), think['count'], int(think['closed'])]))
+        dist.broadcast(vec, self.ctrl_root, group=self.ctrl)
+        count, first, anchor, pages, hit = vec[:5].tolist()
+        budget, active, produced, closed = vec[5:].tolist()
+        if not 0 < count <= self.row_cap or pages <= 0:
+            raise RuntimeError('invalid ADOPT bookkeeping')
+        history = self.prompt_buf[:count]
+        if meta is not None:
+            history.numpy()[:] = meta['tokens']
+        dist.broadcast(history, self.ctrl_root, group=self.ctrl)
+        self.begin_receive(rid, node)
+        # The bookkeeping is complete the moment it is broadcast, but the row
+        # appears only once its closure has landed -- that gap is what lets the
+        # batch keep decoding, and what stops a half-installed row boarding it.
+        # The budget travels as live state, not as a fresh allowance: a row
+        # that already spent its thinking on the sender must not spend it again.
+        self.inflight[rid]['pending'] = dict(
+            tokens=history.tolist(), first=first, anchor=anchor, temp=temp,
+            hit=hit, pages=pages,
+            thinking=dict(budget=budget, active=bool(active),
+                          count=produced, closed=bool(closed)))
+        return dict(rid=rid, tokens=count, posted=True)
+
+    def arrive_rows(self, ids):
+        """Publish the rows whose closures have landed: ADOPT's second half.
+
+        Rank zero decides who is harvested and the header carries that
+        decision, because a batch whose members the ranks disagreed about
+        would deadlock.  Publication is last, so until this returns the row
+        is invisible to step_rows.
+        """
+        receipts = []
+        for rid in ids:
+            if rid not in self.inflight or rid in self.rows:
+                raise RuntimeError('ARRIVE names a row that is not in flight')
+            meta = self.inflight[rid]['pending']
+            receipt = self.finish_receive(rid)
+            row = Row(tokens=meta['tokens'], slot=receipt['slot'],
+                      first=meta['first'], anchor=meta['anchor'],
+                      temp=meta['temp'], hit=meta['hit'],
+                      thinking=ThinkingBudget(**meta['thinking']))
+            self.rows[rid] = row
+            self.reservations[rid] = meta['pages']
+            receipts.append(dict(receipt, rid=rid, tokens=len(meta['tokens'])))
+        return receipts
 
     def admit(self, tokens, max_new, *, emit=None, cancel=None,
               queue_seconds=0.0, temperature=0.0, images=None, thinking_budget_tokens=None):
@@ -682,8 +1004,20 @@ class RequestTooLong(ValueError):
 
 
 # Same control vocabulary and boarding policy as S:/strategy/decode_worker.py.
-VISION_ROOT = '/data/models/DeepSeek-V4.1-Flash'
-OP_STOP, OP_OPEN, OP_STEP, OP_CLOSE, OP_IMAGE = 0, 1, 2, 3, 4
+VISION_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+OP_STOP, OP_OPEN, OP_STEP, OP_CLOSE, OP_IMAGE, OP_MIGRATE = 0, 1, 2, 3, 4, 5
+# A hand-off is two half operations, one per engine instance, named by the
+# peer *global* rank: the fabric spans hosts even though a shard does not.
+OP_SEND, OP_RECV = 6, 7
+# Publish a received row: the CPU half of RECV, so every rank of the host
+# agrees on the bookkeeping that step_rows reads.
+OP_ADOPT = 8
+# Harvest the closures that have landed.  Rank zero names them, because every
+# rank's own fabric finishes at a slightly different instant while ``rows``
+# must stay identical on all eight of them.
+OP_ARRIVE = 9
+# tokens, first, anchor, pages, hit, budget, active, count, closed
+ADOPT_FIELDS = 9
 COLD_METRICS = dict(stored_blocks='stored_blocks', stored_tokens='stored_tokens',
                     lookup_seconds='lookup_seconds', load_seconds='load_seconds',
                     store_seconds='store_seconds', store_drain_seconds='drain_seconds')
@@ -852,7 +1186,7 @@ def pickup(jobs, room, *, block):
     return riders
 
 
-def drive(eng, jobs, max_batch=4):
+def drive(eng, jobs, max_batch):
     """S-side continuous batching: one main-thread owner for all device work.
 
     Fatal compute/collective failures propagate to the launch supervisor. There
@@ -940,13 +1274,6 @@ def drive(eng, jobs, max_batch=4):
         raise
 
 
-# Fixed deployment geometry: 8K chunks, 1M context, 2M physical KV pool.
-CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f_tp8/wcache_nz_v3'
-MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash'
-POOL_TOKENS, SLOTS, MAX_SEQ = 2 << 20, 4, 1 << 20
-CHUNK, REPLAY, MAX_BATCH = 8192, 128, 4
-COLD_NAMESPACE = 'dsv41f-w4a8-tp8'
-COLD_CACHE_BYTES = 50 << 30
 
 
 def cold_budget_bytes():
@@ -1021,8 +1348,14 @@ def bootstrap():
     from model.prefill_config import released_config
 
     rank, local = int(os.environ['RANK']), int(os.environ['LOCAL_RANK'])
-    if int(os.environ['WORLD_SIZE']) != 8 or rank != local or rank not in range(8):
-        raise ValueError('single-node TP8 torchrun required')
+    world = int(os.environ['WORLD_SIZE'])
+    # One engine instance per host, eight TP ranks each. A PD pair launches both
+    # hosts as a single torchrun world so a closure can move rank-to-rank over
+    # HCCL; that world is only the transfer fabric. Every collective the engine
+    # issues runs on `tp`, the eight ranks of this host.
+    if (world % RANKS_PER_NODE or local not in range(RANKS_PER_NODE)
+            or rank % RANKS_PER_NODE != local):
+        raise ValueError('TP8 torchrun required, eight ranks per host')
     if dist.is_initialized():
         raise RuntimeError('bootstrap owns its process groups; already initialized')
     # Do not silently borrow the temporary leaf-test .so paths.
@@ -1042,9 +1375,33 @@ def bootstrap():
         # Set the variable yourself to opt out; we only supply the default.
         os.environ.setdefault('HCCL_OP_EXPANSION_MODE', 'AIV')
         dist.init_process_group('hccl', timeout=timedelta(minutes=30))
+        # new_group is collective over the world, so every host builds the
+        # groups of every host and keeps the pair that covers its own ranks.
+        # One host, one world.  A node's world covers its own ranks and
+        # nothing beyond them: the peer is reached over the control socket and
+        # the hand-off domains, never over a collective.  Neither side has to
+        # have existed when the other started, which is what lets a decode
+        # node arrive, leave and come back while the prefill node keeps serving.
+        if world != RANKS_PER_NODE:
+            raise RuntimeError('a node runs its own world of %d ranks; got %d'
+                               % (RANKS_PER_NODE, world))
+        from strategy.handoff import HANDOFF_NODE, node_role
+        role = node_role()
+        host = HANDOFF_NODE if role == 'decode' else 0
+        shard = list(range(RANKS_PER_NODE))
+        tp = dist.new_group(ranks=shard)
         # Idle followers block only on this CPU group, never on HCCL.
-        ctrl = dist.new_group(backend='gloo', timeout=timedelta(days=365))
+        ctrl = dist.new_group(ranks=shard, backend='gloo',
+                              timeout=timedelta(days=365))
         owners[1] = ctrl
+        # The drivers' socket stands before the domains do, because the root
+        # info that builds a domain travels over it.  It is opened this early
+        # for that reason alone; a lone host opens none.
+        # The drivers' socket used to stand here, before the weights, which
+        # gave the two hosts a narrow window in which to meet.  It now stands
+        # after load(): each side does its own thirty seconds of work first and
+        # only then waits, without a deadline, for the other to show up.
+        link = None
         with torch.inference_mode():
             tokenizer = AutoTokenizer.from_pretrained(MODEL_ROOT,
                 trust_remote_code=True, local_files_only=True)
@@ -1054,10 +1411,22 @@ def bootstrap():
                 raise ValueError('tokenizer must declare one valid EOS token')
             metadata = EngramHash(config, tokenizer)
             # Retain the owner even if load() fails partway through.
-            eng = Engine(EngineConfig(CACHE_ROOT, rank, pool_tokens=POOL_TOKENS,
+            eng = Engine(EngineConfig(CACHE_ROOT, local, pool_tokens=POOL_TOKENS,
                                       slots=SLOTS, max_seq=MAX_SEQ))
             owners[0] = eng
+            eng.tp = tp
+            # rank is local to the host, so the driver also needs to know which
+            # host it is: zero prefills and hands off, the rest decode.
+            eng.role, eng.host_index, eng.link = role, host, link
+            eng.bridge = None
             eng.load()
+            if rank == 0 and role != 'solo':
+                from strategy.handoff import decode_peers, TcpLink
+                link = TcpLink(peer=decode_peers()[0]) \
+                    if role == 'prefill' \
+                    else TcpLink()
+                eng.link = link
+                print('CONTROL_LINK_UP role=%s' % role, flush=True)
             tables = {}
             for layer in config['engram_layer_ids']:
                 keys = [k for k in eng.host.engrams if '.%d.' % layer in k]
@@ -1065,7 +1434,18 @@ def bootstrap():
                     raise ValueError(f'expected one host Engram table for layer {layer}: {keys}')
                 tables[layer] = eng.host.engrams[keys[0]]
             eng.initialize_prefill(metadata, tables, chunk=CHUNK,
-                                   capacity=MAX_SEQ, group=dist.group.WORLD)
+                                   capacity=MAX_SEQ, group=tp)
+            # The hand-off domains stand before any request arrives.
+            # Building one costs seconds and its first transfer pays a link
+            # set-up, so neither may ever land on a live closure.  A lone host
+            # has no peer to pair with and skips this entirely.
+            eng.oob = None
+            if role != 'solo':
+                from strategy.oob import OobFleet
+                eng.oob = OobFleet(ctrl, link, local, RANKS_PER_NODE,
+                                   role == 'prefill')
+                print("OOB_READY rank=%d lane=%d" % (rank, eng.oob.lane),
+                      flush=True)
             # One serialized compute lane: eager encoder and CED reuse scratch.
             # Allocate before decode budgeting; never grow during a request.
             from ops.prefill.native import ops
@@ -1077,8 +1457,9 @@ def bootstrap():
             from model.cold import RestoreWorkspace
             eng.restore_workspace = RestoreWorkspace(eng.past, eng.weights.device)
             from model.vision_runtime import load_vision
-            eng.vision = load_vision(VISION_ROOT, eng.weights.device, world=dist.get_world_size(),
-                                     rank=rank).allocate_buffers(SLOTS)
+            eng.vision = load_vision(VISION_ROOT, eng.weights.device,
+                                     world=dist.get_world_size(tp), rank=local,
+                                     group=tp).allocate_buffers(SLOTS)
             del scratch
             # Measure eager vision while all persistent input/output buffers exist.
             # Release only cached allocations here, before any graph capture.
@@ -1105,7 +1486,7 @@ def bootstrap():
             eng.decode_compute = NativeDecode(eng.weights, eng.past,
                 parallel=eng.prefill_parallel, metadata=metadata, host_tables=tables,
                 capacity=MAX_SEQ, budget_bytes=budget_bytes,
-                batches=tuple(range(1, MAX_BATCH + 1)), libraries=libraries)
+                batches=DECODE_BATCHES, libraries=libraries)
             eng._bound_decode(eng.past).capture()
             eng.bind_scheduler(eos_id=eos, ctrl=ctrl, chunk=CHUNK)
             # All ranks execute the same local path before the command loop.
@@ -1138,11 +1519,30 @@ def main():
     with worker_scope([eng, eng.ctrl], 'WORKER', close=True):
         with torch.inference_mode():
             jobs = queue.Queue()
-            if eng.rank == 0:
+            if eng.rank == 0 and eng.role != 'decode':
                 serve_rank0(eng, jobs)
                 print('ENGINE_READY', flush=True)
-                drive(eng, jobs, MAX_BATCH)
+                if eng.role == 'solo':
+                    drive(eng, jobs, MAX_BATCH)
+                else:
+                    # Disaggregated: this host only prefills, and the decode
+                    # host reports the tokens back through the same Lanes.
+                    # The link is the one the domains were built over.
+                    from strategy.handoff import drive_prefill
+                    drive_prefill(eng, jobs, MAX_BATCH, eng.link)
                 # Only normal completion can promise followers are receiving.
+                eng.command(OP_STOP)
+            elif eng.rank == 0:
+                from strategy.handoff import serve_decode
+                from strategy.beacon import beacon_for
+                print(f'DECODE_READY host={eng.host_index}', flush=True)
+                # Join the cluster only when a notice board is configured.
+                # Without PD_FRONT_URL this is a no-op, so solo and
+                # hand-started pairs behave exactly as they did before.
+                from strategy.handoff import front_url, my_address
+                with beacon_for('decode', MAX_BATCH, front=front_url(),
+                                addr=my_address()) as beacon:
+                    serve_decode(eng, eng.link, MAX_BATCH, beacon=beacon)
                 eng.command(OP_STOP)
             else:
                 while eng.command() is not False:

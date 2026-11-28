@@ -32,10 +32,10 @@ class NativeHead:
     def __init__(self, weights, *, batch, hidden, pre, norm_weight, normalized,
                  logits, norm_library, eps, projection_input=None):
         self.projection, self.closed = None, False
-        if (not isinstance(batch, int) or not 1 <= batch <= 4
+        if (not isinstance(batch, int) or not 1 <= batch <= 8
                 or not math.isfinite(eps) or not 0 < eps <= 3.402823466e38
                 or weights.rank not in range(8)):
-            raise ValueError('head requires B1..4Q6, TP8 weights and finite epsilon')
+            raise ValueError('head requires B1..8Q6, TP8 weights and finite epsilon')
         self.weights, self.library = weights, norm_library
         self.batch, self.device = batch, hidden.device
         self.vocab_offset = weights.rank * 16160
@@ -124,8 +124,8 @@ def dspark_resource_specs(batch, weights):
     seed positions are verify_start+q+1; draft positions start+accepted+1..+5.
     Ring slot 0 must already be initialized by the initial prefill handoff.
     """
-    if type(batch) is not int or not 1 <= batch <= 4:
-        raise ValueError('DSpark supports B1..4Q6')
+    if type(batch) is not int or not 1 <= batch <= 8:
+        raise ValueError('DSpark supports B1..8Q6')
     r, n = batch*6, batch*18
     bf, fp, ix = torch.bfloat16, torch.float32, torch.int64
     specs = {}
@@ -200,7 +200,7 @@ class NativeDSpark:
 
     parallel.sum(tensor) is the owner's allocation-free TP8 SUM on current
     stream. comm/all_gather are native HCCL handles used by existing greedy
-    leaf. Every rank must run identical call order. Only B1..4 is supported.
+    leaf. Every rank must run identical call order. B1..8 is supported.
     Confidence/temperature sampling are intentionally outside this greedy ABI.
     """
     def __init__(self, weights, *, batch, features, result, windows, resources,

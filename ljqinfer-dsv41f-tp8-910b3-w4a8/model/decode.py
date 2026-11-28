@@ -1,7 +1,7 @@
 """Fixed-resource Q6 target and NativeDSpark decode; no arena, prefill operators or second engine.
 
 Build owns storage/descriptors only; canonical weights, Past and TP communicator
-remain borrowed. All production verification uses startup-captured B1..B4 graphs.
+remain borrowed. All production verification uses startup-captured B1/B2/B4/B8 graphs.
 """
 import ctypes as C
 from pathlib import Path
@@ -34,7 +34,7 @@ class NativeDecode:
     descriptors, graph-pool overhead or ACL pinned host staging (10368*sum(B)).
     """
     def __init__(self, weights, past, *, parallel, metadata, host_tables,
-                 capacity, budget_bytes, batches=(1,2,3,4), libraries=None,
+                 capacity, budget_bytes, batches, libraries=None,
                  routed_bank13=None, prepared_weights=None):
         import json
         import numpy as np
@@ -42,11 +42,11 @@ class NativeDecode:
         from model.decode_engram import DecodeHash
         batches = tuple(batches)
         if (1 not in batches or len(set(batches)) != len(batches)
-                or any(type(b) is not int or not 1 <= b <= 4 for b in batches)
+                or any(type(b) is not int or not 1 <= b <= 8 for b in batches)
                 or max(batches) > past.n_slots or not 6 <= capacity <= past.max_seq
                 or parallel.world != 8 or parallel.rank != weights.rank
                 or parallel.device != weights.device or not budget_bytes > 0):
-            raise ValueError('fixed B1..4, TP8 owners, capacity and explicit budget required')
+            raise ValueError('fixed B1..8, TP8 owners, capacity and explicit budget required')
         self.weights, self.past, self.parallel = weights, past, parallel
         self.capacity, self.limit = capacity, budget_bytes
         self.state, self.current, self.plans = 'building', None, {}
@@ -140,12 +140,6 @@ class NativeDecode:
                 self.plans[b] = plan
             size = max(p.workspace_bytes for p in self.plans.values())
             self.workspace = self.alloc((max(32,size),),torch.uint8)
-            # Source stages and batch plans are serialized on the owner stream.
-            # Allocate once: growing during bind retained both physical banks.
-            logits_size = max(source.batch*source.geometry[2]*24*source.geometry[3]
-                              for plan in self.plans.values()
-                              for source in plan.sources.values())
-            self.cube_logits = self.alloc((logits_size,),torch.float32)
             self.stream.synchronize()
             self.state = 'idle'
         except BaseException:
@@ -303,6 +297,7 @@ class NativeDecode:
                             run()
                     self.stream.synchronize()
                     p.drain(completed_stream=self.stream.npu_stream)
+                    print(f"DECODE_CAPTURE rank={self.parallel.rank} batch={p.batch} free={torch.npu.mem_get_info()[0]} alloc={torch.npu.memory_allocated()} reserved={torch.npu.memory_reserved()}", flush=True)
             self.state = 'idle'
         except BaseException:
             self.state = 'failed'
@@ -379,6 +374,39 @@ class NativeDecode:
         self.draft_state[slot] = receipt
         self.state = 'idle'
 
+    def export_draft(self, slot):
+        """The row's draft receipt with its slot stripped; rings live in Past.
+
+        The three DSpark draft rings are Past windows 40..42, so a Past closure
+        already carries this row's draft history.  All that remains outside
+        Past is the receipt, and the slot id inside it is a local coordinate:
+        it is dropped here and re-stamped by import_draft for the new slot.
+        """
+        self._idle()
+        if slot not in self.draft_state:
+            raise ValueError('only an admitted hot slot has a draft receipt')
+        tail = [int(x) for x in list(self.draft_state[slot])[1:]]
+        if len(tail) != 7 or tail[0]+tail[1] != self.past.pos[slot]:
+            raise ValueError('a transferable row must hold a committed receipt')
+        return tail
+
+    def import_draft(self, slot, tail):
+        """Re-stamp an exported receipt onto a slot holding its closure.
+
+        Pairs with export_draft: the Past closure must already be imported, so
+        the receipt is checked against this slot's cursor before it is trusted.
+        """
+        self._idle()
+        tail = [int(x) for x in tail]
+        if (type(slot) is not int or not 0 <= slot < self.past.n_slots
+                or slot in self.past.free_slots or slot in self.past.replay_pending
+                or slot in self.draft_state or len(tail) != 7
+                or tail[0]+tail[1] != self.past.pos[slot]
+                or not 1 <= tail[1] <= 6 or not 0 <= tail[2] < 129280
+                or tail[3] != 1 or tail[4]):
+            raise ValueError('one hot slot with an imported closure and committed receipt required')
+        self.draft_state[slot] = [slot]+tail
+
     def release(self, slot):
         self._idle()
         self.draft_state.pop(slot,None)
@@ -392,7 +420,9 @@ class NativeDecode:
         import torch
         self._idle()
         slots = tuple(slots)
-        p = self.plans.get(len(slots))
+        live = len(slots)
+        width = 4 if live == 3 and 3 not in self.plans else live
+        p = self.plans.get(width)
         if p is None or p.graph is None or p.draft_graph is None:
             raise RuntimeError('batch must have a startup-captured graph group')
         histories = tuple(tuple(r) for r in history_tokens)
@@ -411,6 +441,8 @@ class NativeDecode:
                     or self.past.pt.n_alloc(slot)*self.past.page_tokens < start+6):
                 raise ValueError('decode requires seeded hot slots, reserved Q6 pages and exact history')
             receipts.append(row)
+        pad = width - live
+        receipts.extend([[-1,0,0,0,0,0,0,0]] * pad)
         self.current, self.state = p, 'staging'
         try:
             self.stream.wait_stream(torch.npu.current_stream(self.weights.device))
@@ -422,10 +454,13 @@ class NativeDecode:
             self.stream.synchronize()
             tokens = tuple(tuple(r) for r in p.host_views['tokens'].tolist())
             if any(row[0] != receipt[3] or any(not 0 <= t < 129280 for t in row)
-                   for row,receipt in zip(tokens,receipts)):
+                   for row,receipt in zip(tokens[:live],receipts)):
                 raise RuntimeError('NativeDSpark returned invalid Q6 IDs')
             with torch.npu.stream(self.stream):
-                p.stage(tokens,slots,starts,(1,)*p.batch,histories,temps=temps,thinking=thinking)
+                p.stage(tokens[:live]+((0,)*6,)*pad, slots+(-1,)*pad, starts+(0,)*pad,
+                        (1,)*live+(0,)*pad, histories+((),)*pad,
+                        temps=None if temps is None else tuple(temps)+(0.,)*pad,
+                        thinking=None if thinking is None else tuple(thinking)+(None,)*pad)
             self.state = 'prepared'
         except BaseException:
             self.state = 'failed'
@@ -469,6 +504,10 @@ class NativeDecode:
         rows = p.checked_view.tolist()
         # Validate the complete receipt before updating ANY host cursor.
         for row,slot,start in zip(rows,p.slots,p.starts):
+            if slot == -1:
+                if row[0] != -1 or row[1] or row[2] or row[4] or row[5]:
+                    raise RuntimeError(f'inactive row published a receipt: {row}')
+                continue
             if (row[5] or row[0] != slot or row[1] != start or row[4] != 1
                     or not 1 <= row[2] <= 6 or not 0 <= row[3] < 129280
                     or self.past.pos[slot] != start):
@@ -477,6 +516,7 @@ class NativeDecode:
         with torch.npu.stream(self.stream):
             p.seed_graph.replay()
         self.stream.synchronize()
+        rows = [row for row in rows if row[4]]
         for row in rows:
             self.past.pos[row[0]] = row[1]+row[2]
             self.draft_state[row[0]] = row
@@ -507,7 +547,7 @@ class NativeDecode:
         self.shared.clear()
         self.w8_prepared.clear()
         self.w4_scales.clear()
-        self.workspace = self.cube_logits = self.inv_freq = self.rope = None
+        self.workspace = self.inv_freq = self.rope = None
         self.host_tables.clear()
         self.weights = self.past = self.parallel = self.hasher = None
 
@@ -616,7 +656,7 @@ class DecodeBatch:
                 prepared = {k:o.weight(prefix+name,fp) for k,name in names.items()}
                 source = Source(o.weights,layer,tensors,prepared,batch=b,ratio=view.ratio,
                     score_width=width,norm_library=norm,gemm_library=gemm,eps=c['norm_eps'],
-                    borrowed=borrowed,w8_prepared=o.w8_prepared,
+                    borrowed=borrowed,w8_prepared=o.w8_prepared,scratch_pages=canonical.index_pool.reserve,
                     candidate_rows=self.candidate_rows if layer >= c['candidate_source_layer'] else None,
                     produce_candidates=layer == c['candidate_source_layer'], parallel=o.parallel)
                 self.sources[layer] = source
@@ -716,7 +756,8 @@ class DecodeBatch:
             raise ValueError('one finite non-negative temperature per batch row')
         if thinking is not None and len(thinking) != self.batch:
             raise ValueError('one thinking state per batch row required')
-        bias = ([state.preview(ids) for state,ids in zip(thinking,tokens)]
+        bias = ([state.preview(ids) if enabled else [0.0]*6
+                 for state,ids,enabled in zip(thinking,tokens,active)]
                 if thinking is not None else [[0.0]*6 for _ in range(self.batch)])
         self.host_views['end_bias'][:] = bias
         for key,value in (('tokens',tokens),('slots',slots),('start',starts),
@@ -802,7 +843,7 @@ class TargetLayer:
         from ops.decode.w4a8 import W4A8GroupedMatmul
         from ops.decode.wo_b import WoB
         from ops.decode.hc_project import HCProject
-        if not 1 <= batch <= 4 or not 0 <= layer < config['n_layers']:
+        if not 1 <= batch <= 8 or not 0 <= layer < config['n_layers']:
             raise ValueError('invalid fixed target layer')
         if parallel.world != 8 or x.device != parallel.device:
             raise ValueError('target layer requires its owning TP8 device')

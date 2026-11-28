@@ -9,7 +9,7 @@ import ctypes as C
 from ops.queued import queued
 
 # Must match the compiled ops/decode/norm.cpp capacity ABI. B8 needs a rebuild.
-Q, MAX_BATCH = 6, 4
+Q, MAX_BATCH = 6, 8
 
 
 class DecodeHash:
@@ -126,14 +126,14 @@ class RawRows:
 
 
 def engram_resource_specs(*, batch):
-    """Caller-owned, contiguous, 32-byte-aligned NPU storage (B1..B4, Q6).
+    """Caller-owned, contiguous, 32-byte-aligned NPU storage (B1..B8, Q6).
 
     hidden/out may be the SAME complete tensor; all other ranges are disjoint.
     Serialized layers may share scratch, but only after their last consumer.
     No padding/active mask: every one of the B*6 supplied tokens participates.
     """
     if type(batch) is not int or not 1 <= batch <= MAX_BATCH:
-        raise ValueError('Engram requires fixed B1..B4 and Q6')
+        raise ValueError('Engram requires fixed B1..B8 and Q6')
     r = batch * Q
     return dict(packed=((batch*Q*3*288,), 'uint8'),
                 rows=((r,768), 'bfloat16'),

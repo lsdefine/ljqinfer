@@ -47,4 +47,15 @@ for batch in range(1,5):
   for k in ([0,1] if repeat%2==0 else [1,0]):times[k].append(measure([ga,gb][k]))
  a,b=map(statistics.median,times);row=dict(batch=batch,bit_exact=True,cases=25,baseline_us=a,candidate_us=b,saving_us=a-b,samples=times)
  results.append(row);print(json.dumps(row),flush=True);del ga,gb
+# Large batches must match independent B<=4 calls through the original three leaves.
+for batch in (8,64,128):
+ rows=batch*6
+ x=torch.randn((rows,512),device='npu').bfloat16(); w=torch.randn(512,device='npu'); freq=torch.randn(rows,64,device='npu')
+ y=torch.empty_like(x); z=torch.empty_like(x); n=torch.empty_like(x[:24]); rot=torch.empty_like(n)
+ torch.npu.synchronize()
+ for i in range(0,rows,24):
+  invoke(old.dec_rms_norm_f32,x[i:],w,n,4,512,F(1e-6));invoke(old.dec_rope,n,freq[i:],rot,4,1,512,0);invoke(att.dec_kv_qdq,rot,y[i:],4)
+ invoke(new.dec_kv_prepare,x,w,freq,z,batch,F(1e-6));invoke(new.dec_kv_prepare,x,w,freq,x,batch,F(1e-6));torch.npu.synchronize()
+ for got in (x,z):assert torch.equal(got.cpu().view(torch.int16),y.cpu().view(torch.int16)),batch
+ print('bit-exact large batch (in-place and out-of-place):',batch,flush=True)
 print('RESULT_JSON',json.dumps(results));print('PASS',flush=True)

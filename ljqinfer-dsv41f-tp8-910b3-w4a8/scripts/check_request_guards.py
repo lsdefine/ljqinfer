@@ -44,10 +44,25 @@ def main():
         pass
     else:
         raise AssertionError('KV budget was not enforced before command')
+    adopt = Engine.__new__(Engine)
+    adopt.rows, adopt.failed, adopt.row_cap = {}, None, 1024*1024
+    adopt.past = SimpleNamespace(page_tokens=16,
+                                 pt=SimpleNamespace(n_pages=16, n_slots=2))
+    adopt.reservations = {0: 15}
+    assert adopt.can_adopt([1]*2, 1, 0) is True
+    assert adopt.can_adopt([1]*16, 8, 0) is False
+    assert adopt.can_adopt([1]*2, 1, 99) is False
+    assert adopt.can_adopt([], 1, 0) is False
+    assert adopt.can_adopt([1]*adopt.row_cap, 1, 0) is False
+    adopt.rows = {1: object(), 2: object()}
+    assert adopt.can_adopt([1]*2, 1, 0) is False
+    adopt.rows = {}
+    adopt.reservations = {}
+    assert adopt.can_adopt([1]*2, 1, 0) is True
     assert eng.validate_request([1]*(600*1024), 8, 0) == 8
     backend.query([1,2], 8, 0)
     assert jobs.qsize() == 1 and backend.failure is None and eng.failed is None
-    print(f'PASS {len(bad)} bad requests rejected; next valid request accepted; 600K admission; KV wait')
+    print(f'PASS {len(bad)} bad requests rejected; next valid request accepted; 600K admission; KV wait; adopt gate')
 
 def http_check():
     import threading

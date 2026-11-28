@@ -29,7 +29,7 @@ __all__ = ["ServiceLayer", "ServiceError", "GenerationResult", "SurfaceParser"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TOKENIZER = os.environ.get(
     "LJQINFER_TOKENIZER",
-    "/data/models/DeepSeek-V4.1-Flash/tokenizer.json",
+    "/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend/tokenizer.json",
 )
 MODEL_NAME = "deepseek-v41-flash"
 

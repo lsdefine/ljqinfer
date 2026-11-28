@@ -1,35 +1,23 @@
-"""Greedy speculative generation over one prefilled slot.
+"""Speculative generation over one prefilled slot.
 
 The drafter proposes block_size continuations after the accepted token, the
 backbone scores all Q = block_size + 1 rows in one pass, and the longest
-proposed prefix the backbone's own argmax reproduces is kept. Row 0 carries the
+proposed prefix the backbone's own draw reproduces is kept. Row 0 carries the
 already accepted token, so every step lands at least one token and the emitted
-stream is exactly greedy decoding: each token is the backbone's argmax at its
-own position, whatever the drafter guessed.
+stream is exactly what the backbone alone would have drawn: each token comes
+from the p=.95 nucleus at its own position, whatever the drafter guessed.
 
 Nothing here owns weights, Past or the token history; the caller does. The
 decoder keeps the committed token history only because Engram rows for a draft
 window are keyed by the n-gram sitting before it.
 """
 from dataclasses import dataclass
-from collections import Counter
 import time
 import torch
-from ops.decode.argmax import argmax_rows, sample_rows, temp_rows
+from ops.decode.argmax import temp_rows
+from ops.decode.sampling import top_p_rows
 from model.decode_attention import DecodeScratch, slot_rows
 from model.past import WINDOW_TOKENS
-
-# Repetition damping over a sliding window of committed tokens.  A thinking
-# loop is a high-confidence attractor: its top-1 sits near certainty, so
-# temperature alone never leaves it, and damping what was just said is what
-# breaks the loop.
-_REP_PEN = 0.5
-_REP_WIN = 128
-# How often a token may recur in that window before it is damped at all.
-# Ordinary prose repeats articles and punctuation constantly, so charging
-# from the first sight would tax every step, and the drafter -- which
-# proposes undamped -- would lose its guesses to the mismatch.
-_REP_MIN = 4
 
 
 def _starts(starts, device):
@@ -67,12 +55,6 @@ class SpecDecoder:
         if not 2 <= self.window <= self.block + 1:
             raise ValueError('a window holds the accepted token plus its draft')
         self.ngram = int(model.c['engram_max_ngram_size']) - 1
-        self.pen = _REP_PEN
-        self.pwin = _REP_WIN
-        self.pmin = _REP_MIN
-        # Engram keys off its own short tail, the penalty needs a longer one,
-        # so the row state carries whichever of the two reaches further back.
-        self.keep = max(self.ngram, self.pwin if self.pen > 0 else 0)
 
     def open(self, main_hidden, token, *, past, slot, history, temperature=0.0):
         """Seed the drafter windows from the prefill tail and draft one block.
@@ -104,7 +86,7 @@ class SpecDecoder:
         state = self._draft(main_hidden[-1:], token, past=past, slot=row, start=start,
                             temperature=temperature)
         state.temp = float(temperature)
-        state.hist = hist[len(hist) - min(len(hist), self.keep):]
+        state.hist = hist[len(hist) - min(len(hist), self.ngram):]
         return state
 
     # ---- batched verify ------------------------------------------------
@@ -169,31 +151,17 @@ class SpecDecoder:
         # later round would sample at whatever the capture happened to see.
         tempv = temp_rows(b * w, 0.0, qin.device)
         temph = torch.empty(b * w, dtype=torch.float32).pin_memory()
-        # Which ids to damp on each verify row, and by how much.  A weight of
-        # zero is a no-op, so unused columns carry weight zero and any id.
-        pid = torch.zeros(b * w, self.pwin, dtype=torch.int64,
-                          device=qin.device)
-        pwt = torch.zeros(b * w, self.pwin, dtype=torch.float32,
-                          device=qin.device)
-        pidh = torch.empty_like(pid, device='cpu').pin_memory()
-        pidh.zero_()
-        pwth = torch.empty_like(pwt, device='cpu').pin_memory()
-        pwth.zero_()
 
         def body():
             out = self.model.forward(rows, past=past, slot=slots,
                                      scratch=scratch, history_tokens=hists)
-            if self.pen > 0:
-                # These rows may hold only this rank's slice of the
-                # vocabulary, so ids that live on another rank are dropped
-                # here rather than indexed out of bounds.
-                keep = pid < out.logits.shape[1]
-                # Repeats land on the same columns, so a duplicated id damps
-                # twice -- the window counts frequency for free.
-                out.logits.scatter_add_(
-                    1, torch.where(keep, pid, torch.zeros_like(pid)),
-                    (pwt * keep).to(out.logits.dtype))
-            greedy = sample_rows(out.logits, tempv).view(b, w)
+            # Nucleus sampling rather than a bare argmax: the tail of a
+            # 129k vocabulary is wide enough that an untruncated draw
+            # eventually lands on a token no tool format can absorb, and a
+            # thinking loop is a top-1 sitting near certainty.  Cutting the
+            # tail at p=.95 removes the first and lets temperature reach
+            # the second.
+            greedy = top_p_rows(out.logits, tempv).view(b, w)
             # Accepted length per request: the draft token at q+1 must equal
             # what the model itself would emit at q.
             keep = (qin[:, 1:] == greedy[:, :-1]).cumprod(1).sum(1)
@@ -214,7 +182,6 @@ class SpecDecoder:
             slots=slots, graph=graph, scratch=scratch, qin=qin, qinh=qinh,
             rows=rows, rowsh=rowsh, greedy=greedy, keep=keep,
             tempv=tempv, temph=temph,
-            pid=pid, pwt=pwt, pidh=pidh, pwth=pwth,
             hidden=out.main_hidden,
             hkeep=torch.empty(b, dtype=keep.dtype, device='cpu').pin_memory(),
             hgre=torch.empty(b, w, dtype=greedy.dtype,
@@ -338,40 +305,6 @@ class SpecDecoder:
         g['tempv'].copy_(th, non_blocking=True)
         g['d']['tempd'].copy_(td, non_blocking=True)
 
-    def _fill_pen(self, states, g):
-        """Point the graph at the tokens a row has overused.
-
-        Only the count above the free allowance is charged, so a run that
-        is not repeating itself hands the graph an all-zero weight and the
-        drafter's guesses stand untouched.
-
-        Verify samples one token per window row, so a request's charge is
-        written across its own window span, at the pitch the temperatures
-        use.  A batch mixes requests and each row carries its own history,
-        so no row can ever be charged for what another one said.
-        """
-        if self.pen <= 0:
-            return
-        w, k, t = self.window, self.pwin, self.pmin
-        pidh, pwth = g['pidh'], g['pwth']
-        pwth.zero_()
-        for r, st in enumerate(states):
-            tail = st.hist[-k:]
-            if len(tail) <= t:
-                continue
-            hot = [(i, c - t) for i, c in Counter(tail).items() if c > t]
-            if not hot:
-                continue
-            hot = hot[:k]
-            n = len(hot)
-            ids = torch.tensor([h[0] for h in hot], dtype=torch.int64)
-            wts = torch.tensor([-self.pen * h[1] for h in hot],
-                               dtype=torch.float32)
-            pidh[r * w:(r + 1) * w, :n] = ids
-            pwth[r * w:(r + 1) * w, :n] = wts
-        g['pid'].copy_(pidh, non_blocking=True)
-        g['pwt'].copy_(pwth, non_blocking=True)
-
     def step_gb(self, states, *, past, slots):
         """One batched verify round: replay, commit, redraft every request.
 
@@ -412,7 +345,6 @@ class SpecDecoder:
         self._fill_qrows(states, g['qin'])
         g['qinh'].copy_(g['qin'])
         self._fill_temps(states, g)
-        self._fill_pen(states, g)
         t0 = mark('host_in', t0)
         # Staging feeds rows the leading layers read, so it has to be done
         # and visible before the replay: overlapping it under a mid-graph gate
@@ -463,7 +395,7 @@ class SpecDecoder:
         # window instead would repeat the previous token and drop the newest.
         # Both are already on the host from the copies above, so neither costs
         # a device sync.
-        ng, qh, gre = self.keep, g['qinh'], g['hgre']
+        ng, qh, gre = self.ngram, g['qinh'], g['hgre']
         out, toks = [], []
         # Take the round out of the graph's space and into each slot's row
         # before another replay can write over it.

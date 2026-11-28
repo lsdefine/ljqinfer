@@ -27,7 +27,7 @@ import torch
 import torch.distributed as dist
 from tokenizers import Tokenizer
 
-from ops.decode.argmax import sample_rows
+from ops.decode.sampling import top_p_rows
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from model.checkpoint_weights import CheckpointWeights  # noqa: E402
@@ -321,7 +321,7 @@ class Engine:
         ph['cache_hit_tokens'] = row.hit_tokens
         # The first generated token comes out of prefill and is sampled at
         # the request's temperature like every token after it.
-        token = sample_rows(out.logits[-1:], float(temp))[0]
+        token = top_p_rows(out.logits[-1:], float(temp))[0]
         row.first = int(token)
         row.state = self.spec.open(out.main_hidden, token, past=past, slot=slot,
                                    history=row.tokens, temperature=temp)

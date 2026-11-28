@@ -4370,3 +4370,30 @@ state a span in a single slice; the charge can say it the same way.
 ```text
 feat: add native TP8 image input with bounded validation
 ```
+
+
+---
+
+```text
+Draw verify tokens from a p=.95 nucleus and drop the repetition damping
+
+The damping was a patch over the wrong layer.  A greedy verify step always
+takes the single highest logit, so once the backbone entered a loop the only
+way out was to push already-seen ids down by hand, which meant carrying a
+penalty window per row, two staging buffers into the graph, and a host-side
+Counter over the committed history every step -- and it still only bent the
+scores it happened to know about.
+
+Sampling from the top .95 of the mass removes the reason that machinery
+existed.  The tail of a 129k vocabulary is wide enough that an untruncated
+draw eventually lands on a token nothing supports, which is the malformed
+tool call; a bare argmax is narrow enough to cycle.  The nucleus is both
+bounds at once, and it is what the Ascend deployment has been serving.
+
+The op follows that one: ascending sort, cumulative softmax, an upper bound
+at 1-p for the cut, then an upper bound at the rescaled draw.  Walking the
+CDF upward means the kept set is the end of the sorted row, so the draw maps
+back through the sort permutation directly and no inverse permutation is
+needed.  The host-side checks in tests/test_top_p_sampling.py pin the cut and
+the draw against a transcription of that chain.
+```

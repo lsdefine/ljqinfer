@@ -84,7 +84,7 @@ def test_image_request_bypasses_cold_flow_until_release(monkeypatch, cancelled):
     import strategy.decode_worker as dw
     from model.past import SlotPool
     monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
-    monkeypatch.setattr(dw, 'sample_rows', lambda *a: torch.tensor([7]))
+    monkeypatch.setattr(dw, 'top_p_rows', lambda *a: torch.tensor([7]))
     past=SlotPool(1,32,device='cpu')
     flow=Mock()
     trunk=SimpleNamespace(prefill_chunk=Mock(), finish_prefill=lambda slot:

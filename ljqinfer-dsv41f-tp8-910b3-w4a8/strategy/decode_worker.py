@@ -554,6 +554,12 @@ class Engine:
         if op == OP_STOP:
             return False
         self._scheduler_live()
+        if op == OP_REOOB:
+            # The driver already holds the fresh blobs and rebuilds just
+            # after this header; the followers take theirs from it.
+            if self.rank != 0:
+                self.oob.rebuild()
+            return True
         if op == OP_IMAGE:
             return self.exchange_images(arg, images)
         if op == OP_OPEN:
@@ -1016,6 +1022,12 @@ OP_ADOPT = 8
 # rank's own fabric finishes at a slightly different instant while ``rows``
 # must stay identical on all eight of them.
 OP_ARRIVE = 9
+
+# A peer that comes back is a new process: it minted new root infos, so the
+# pair domains have to be stood up again.  Every rank builds its own domain,
+# so the rebuild travels as an opcode instead of happening behind the
+# followers' backs.
+OP_REOOB = 10
 # tokens, first, anchor, pages, hit, budget, active, count, closed
 ADOPT_FIELDS = 9
 COLD_METRICS = dict(stored_blocks='stored_blocks', stored_tokens='stored_tokens',
@@ -1542,7 +1554,35 @@ def main():
                 from strategy.handoff import front_url, my_address
                 with beacon_for('decode', MAX_BATCH, front=front_url(),
                                 addr=my_address()) as beacon:
-                    serve_decode(eng, eng.link, MAX_BATCH, beacon=beacon)
+                    from strategy.handoff import LinkLost
+                    while True:
+                        try:
+                            serve_decode(eng, eng.link, MAX_BATCH,
+                                         beacon=beacon)
+                            break         # the peer said goodbye in order
+                        except LinkLost as gone:
+                            # The prefill host went away.  This one is
+                            # intact, already holds the weights, and
+                            # released its rows on the way out, so dying
+                            # in sympathy would turn one host's crash
+                            # into a two-host reload.  Wait for the peer
+                            # to come back instead.
+                            print('[pd] prefill host gone (%r); waiting'
+                                  % (gone,), flush=True)
+                            eng.link.reaccept()
+                            # Collect before pulling the followers in: a
+                            # peer that dies again must not leave them
+                            # stranded inside a half-finished collective.
+                            try:
+                                blobs = eng.oob.collect()
+                            except LinkLost as again:
+                                print('[pd] peer vanished again (%r)'
+                                      % (again,), flush=True)
+                                continue
+                            eng.command(OP_REOOB)
+                            eng.oob.rebuild(blobs)
+                            print('[pd] pair domains rebuilt; serving again',
+                                  flush=True)
                 eng.command(OP_STOP)
             else:
                 while eng.command() is not False:

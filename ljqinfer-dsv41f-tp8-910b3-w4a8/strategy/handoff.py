@@ -23,6 +23,7 @@ import urllib.request
 
 HANDOFF_NODE = 1        # the host that decodes when the stack spans two hosts
 POLL_SECONDS = 0.0005   # idle wait while remote rows are outstanding
+HANDOFF_SECONDS = 2.0   # bounded wait for READY before prefilling the next row
 # Closures in flight at once.  HCCL point-to-point has no tag: a comm pairs
 # sends and receives in issue order, so two overlapping closures would read
 # each other's bytes.  Depth one is a protocol requirement, not a tuning knob.
@@ -86,7 +87,7 @@ class Link:
 
     def _unwrap(self, msg):
         if msg is None:
-            raise RuntimeError('control link lost') from self.failure
+            raise LinkLost('control link lost') from self.failure
         return msg
 
     def recv(self):
@@ -201,6 +202,16 @@ def node_role(argv=None, path=None):
                        % (me, CLUSTER_FILE))
 
 
+class LinkLost(RuntimeError):
+    """The control connection ended.  Says nothing about this host's health.
+
+    Worth its own type because the two failures a driver can see want
+    opposite answers: a broken engine must stop, while a peer that merely
+    went away is worth waiting for.  Telling them apart by message text
+    would be guesswork.
+    """
+
+
 class TcpLink:
     """Same contract as Link, over an ordinary socket instead of a process group.
 
@@ -218,6 +229,7 @@ class TcpLink:
         self.failure = None
         self.route = None
         self.sending = threading.Lock()
+        self.peer, self.port, self.listener = peer, port, None
         self.sock = self._accept(port, timeout) if peer is None \
             else self._connect(peer, port, timeout)
         # The deadline above belongs to the handshake only.  A control link is
@@ -229,18 +241,55 @@ class TcpLink:
                                        name='bridge', daemon=True)
         self.reader.start()
 
-    @staticmethod
-    def _accept(port, timeout):
-        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind(('0.0.0.0', port))
-        listener.listen(1)
-        listener.settimeout(timeout)
-        try:
-            sock, _ = listener.accept()
-        finally:
-            listener.close()
+    def _accept(self, port, timeout):
+        # The listener outlives the connection on purpose.  A prefill host may
+        # be restarted -- after a crash, or just to pick up new code -- and if
+        # the only listening socket died with the first connection, nothing on
+        # this host would ever answer again: the peer would retry forever
+        # against a closed port and the only cure would be restarting a
+        # perfectly healthy decode host, weights and all.
+        if self.listener is None:
+            listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(('0.0.0.0', port))
+            listener.listen(1)
+            self.listener = listener
+        self.listener.settimeout(timeout)
+        sock, _ = self.listener.accept()
         return sock
+
+    def reaccept(self, timeout=None):
+        """Wait for the peer to connect again, on the same listening port.
+
+        Only meaningful for the accepting side: the connecting side simply
+        retries in `_connect`.  Everything the dead connection carried is
+        dropped, because the peer that comes back has no memory of it -- it
+        will offer its rows again from scratch.
+        """
+        if self.peer is not None:
+            raise RuntimeError('only the accepting side can re-accept')
+        try:
+            self.sock.close()
+        except BaseException:
+            pass
+        while True:
+            try:
+                self.inbox.get_nowait()
+            except queue.Empty:
+                break
+        # route is the fast path installed by the owner of this link;
+        # the reconnected peer speaks the same protocol, so it still holds.
+        self.failure = None
+        print('control link: waiting for the peer to come back on port %d'
+              % self.port, flush=True)
+        self.sock = self._accept(self.port, timeout)
+        self.sock.settimeout(None)
+        self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        import threading
+        self.reader = threading.Thread(target=self._read_forever,
+                                       name='bridge', daemon=True)
+        self.reader.start()
+        print('CONTROL_LINK_UP role=decode (re-accepted)', flush=True)
 
     @staticmethod
     def _connect(peer, port, timeout):
@@ -292,7 +341,7 @@ class TcpLink:
 
     def _unwrap(self, msg):
         if msg is None:
-            raise RuntimeError('control link lost') from self.failure
+            raise LinkLost('control link lost') from self.failure
         return msg
 
     def recv(self):
@@ -365,6 +414,18 @@ def drive_prefill(eng, jobs, max_batch, link, node=HANDOFF_NODE):
             lane.emit(event)
         return True
 
+    queued, order = {}, threading.Lock()
+
+    def settle(msg):
+        """Account for an event the driver just handled itself."""
+        rid = msg.get('rid')
+        with order:
+            left = queued.get(rid, 0) - 1
+            if left > 0:
+                queued[rid] = left
+            else:
+                queued.pop(rid, None)
+
     def forward(msg):
         """Hand a decoded token to its client from the reader thread.
 
@@ -376,57 +437,88 @@ def drive_prefill(eng, jobs, max_batch, link, node=HANDOFF_NODE):
         event only touches the request's own queue, which is a Queue and has
         no single-owner rule, so it is safe to deliver here; READY is not, it
         answers with a collective, so it still goes to the driver.
+
+        What is not safe is overtaking.  Thread safety was never the hard
+        part; per-row order is.  An event that went to the inbox is still
+        waiting there, and delivering a later one for the same row now would
+        put it (or an `end`, which retires the row) ahead of the earlier one
+        and strand that one as a stray.  So the fast path is refused per row,
+        not per link: a row with nothing queued still flies, which is the
+        whole point of being here, and only a row that is already waiting
+        keeps waiting.
         """
-        if not busy.is_set() or msg.get('kind') != 'event':
-            return False      # idle driver polls promptly; let it batch them
+        if msg.get('kind') != 'event':
+            return False      # READY answers with a collective: driver's job
+        rid = msg.get('rid')
+        with order:
+            if not busy.is_set() or queued.get(rid, 0):
+                # Idle driver polls promptly, so let it batch them; a row
+                # with something already queued must stay in that order.
+                queued[rid] = queued.get(rid, 0) + 1
+                return False
         return deliver(msg)   # False -> unknown row, driver will complain
 
     link.route = forward
+
+    def handle(msg):
+        """Answer one control message from the peer: the driver's own half.
+
+        Factored out because READY is now answered from two places -- the
+        top of the loop, and the bounded wait right after an offer -- and a
+        second copy would drift from the first the day either one changes.
+        """
+        if msg['kind'] == 'event':
+            # Not mid-prefill, so the reader left this one to us.
+            handled = deliver(msg)
+            settle(msg)
+            if not handled:
+                # The same race the stray branch below forgives: the client
+                # went away (or the row errored) while a token for it was
+                # still in flight.  Dropping a token nobody awaits costs
+                # nothing; raising took the engine down for one dead client.
+                print('[pd] stray event for rid=%s' % msg.get('rid'),
+                      flush=True)
+            return
+        with guard:
+            lane = live.get(msg['rid'])
+        if lane is None:
+            # Already finished, refused or errored out from under this
+            # message.  Serving the rest matters more than being right
+            # about a row nobody is waiting for.
+            print('[pd] stray %s for rid=%s'
+                  % (msg.get('kind'), msg.get('rid')), flush=True)
+            return
+        if msg['kind'] != 'ready':
+            raise RuntimeError('unknown control message kind')
+        # The peer has a slot; both hosts enter the fabric now.  Pushing a
+        # long closure takes about as long as prefilling it, so the reader
+        # must keep delivering meanwhile.
+        busy.set()
+        ts = time.perf_counter()
+        try:
+            receipt = eng.command(OP_SEND, node, (lane.rid,))
+        finally:
+            busy.clear()
+        with guard:
+            handed.add(lane.rid)        # the peer owns the slot now
+        # Sizing the hand-off needs the bytes next to the seconds: the
+        # fabric is shared, so a slow send is only meaningful against how
+        # much of a closure actually moved.
+        print('[pd] send rid=%d seconds=%.3f bytes=%d skel=%d '
+              'wire=%.3f ctrl=%.3f' % (lane.rid, time.perf_counter()-ts,
+              receipt.get('tensor_bytes', -1) if receipt else -1,
+              receipt.get('skeleton_bytes', -1) if receipt else -1,
+              receipt.get('wire_seconds', -1.0) if receipt else -1.0,
+              eng.control_seconds),
+              flush=True)
+
     try:
         while True:
             while True:
                 msg = link.poll()
                 if msg is None:
                     break
-                if msg['kind'] == 'event':
-                    # Not mid-prefill, so the reader left this one to us.
-                    if not deliver(msg):
-                        raise RuntimeError('token for an unknown row')
-                    continue
-                with guard:
-                    lane = live.get(msg['rid'])
-                if lane is None:
-                    # The row was already finished, refused or errored out from
-                    # under this message.  Serving the rest matters more than
-                    # being right about a row nobody is waiting for.
-                    print('[pd] stray %s for rid=%s' % (msg.get('kind'),
-                                                        msg.get('rid')),
-                          flush=True)
-                    continue
-                if msg['kind'] == 'ready':
-                    # The peer has a slot; both hosts enter the fabric now.
-                    # Pushing a long closure takes about as long as prefilling
-                    # it, so the reader must keep delivering meanwhile.
-                    busy.set()
-                    ts = time.perf_counter()
-                    try:
-                        receipt = eng.command(OP_SEND, node, (lane.rid,))
-                    finally:
-                        busy.clear()
-                    with guard:
-                        handed.add(lane.rid)    # the peer owns the slot now
-                    # Sizing the hand-off needs the bytes next to the seconds:
-                    # the fabric is shared, so a slow send is only meaningful
-                    # against how much of a closure actually moved.
-                    print('[pd] send rid=%d seconds=%.3f bytes=%d skel=%d '
-                          'wire=%.3f ctrl=%.3f' % (lane.rid, time.perf_counter()-ts,
-                          receipt.get('tensor_bytes', -1) if receipt else -1,
-                          receipt.get('skeleton_bytes', -1) if receipt else -1,
-                          receipt.get('wire_seconds', -1.0) if receipt else -1.0,
-                          eng.control_seconds),
-                          flush=True)
-                else:
-                    raise RuntimeError('unknown control message kind')
+                handle(msg)
             while orphans:
                 # A row the peer refused: free it here so its pages stop
                 # standing between us and the next prefill.
@@ -479,6 +571,25 @@ def drive_prefill(eng, jobs, max_batch, link, node=HANDOFF_NODE):
                            'meta': row_meta(eng, lane)})
                 with guard:
                     live[lane.rid] = lane
+                # Hand this row over before prefilling the next one.  The
+                # peer answers READY in milliseconds when it has a slot,
+                # and OP_SEND only posts the closure -- settle_outbound
+                # waits for the bytes later -- so the cost here is one
+                # round trip, against the seconds the row would otherwise
+                # spend waiting for the next prefill to release the driver.
+                # Bounded: a peer that never answers cannot stop this host.
+                deadline = time.perf_counter() + HANDOFF_SECONDS
+                while time.perf_counter() < deadline:
+                    with guard:
+                        settled = (lane.rid in handed
+                                   or lane.rid in orphans)
+                    if settled or lane.closed:
+                        break
+                    msg = link.poll()
+                    if msg is None:
+                        time.sleep(POLL_SECONDS)
+                        continue
+                    handle(msg)
             for lane in list(live.values()):
                 if (lane.cancel is not None and lane.cancel.is_set()
                         and lane.rid not in cancelled):
@@ -586,8 +697,27 @@ def serve_decode(eng, link, max_batch, node=0, beacon=None):
         # error, or every handed-over request would wait for a token forever.
         for rid in ([lane.rid for lane in lanes]+[m['rid'] for m in offers]
                     +list(flight)):
-            link.send({'kind': 'event', 'rid': rid,
-                       'event': {'type': 'error', 'error': repr(exc)}})
+            try:
+                link.send({'kind': 'event', 'rid': rid,
+                           'event': {'type': 'error', 'error': repr(exc)}})
+            except BaseException:
+                # The usual reason this loop fails at all is that the link
+                # died, so telling the peer is exactly what cannot work.  A
+                # send that raises here would replace `exc` with a confusing
+                # one and skip the rows after it; the local release below is
+                # what actually matters once nobody is listening.
+                pass
+        for lane in list(lanes)+list(flight.values()):
+            # Our slots, and no message is coming to free them: a row whose
+            # client is unreachable has no reason to hold a slot, and the
+            # engine outlives this loop.
+            try:
+                lane.cancel.set()
+                lane.finish(eng)
+            except BaseException:
+                pass
+        lanes[:], offers[:] = [], []
+        flight.clear()
         raise
 
 
@@ -614,7 +744,11 @@ def _decode_forever(eng, link, max_batch, node, lanes, offers, flight,
                         lane.cancel.set()
                 offers[:] = [m for m in offers if m['rid'] != msg['rid']]
             else:
-                raise RuntimeError('unknown control message kind')
+                # A peer that speaks a newer protocol, or a stray
+                # message from a connection that just came back, is
+                # not a reason to take this host down: log and skip.
+                print('[pd] ignoring unknown control message: %r'
+                      % (msg,), flush=True)
             msg = link.poll()
         _harvest(eng, link, flight, lanes, node, max_batch)
         # One integer store: how many rows this host could still adopt.  The

@@ -6780,3 +6780,100 @@ Comparing a disaggregated pair against two lone machines is only honest if
 both shapes answer the same prompt for the same output length and the numbers
 come from what the server reports per request, not from wall time guesses.
 ```
+
+---
+
+```text
+pd: do not kill the engine over a token whose row already ended
+
+drive_prefill raised RuntimeError('token for an unknown row') whenever
+deliver() reported the rid was gone from `live`.  That is a reachable
+race, not an invariant violation: the reader thread delivers events
+straight to the lane while `busy` is set, but parks them in the inbox
+otherwise, so two messages for one rid can be *processed* out of order.
+A token that arrived before `busy` waits in the inbox while a later
+`end` takes the fast path and pops the row; the driver then hands the
+stale token to a row nobody is waiting for and the whole 8-rank engine
+dies with it.
+
+Observed in production: 106 requests served, then rank0 raised at
+rid~105/106 and ranks 1..7 followed with gloo "connection closed by
+peer" + SIGTERM.  Dropping the stale token is what the neighbouring
+stray-ready branch already does, for the same reason -- serving the
+rest matters more than being right about a row nobody awaits.
+
+Note for follow-up (not fixed here): the decode node stops listening on
+the control port once its peer dies, so a restarted prefill node can
+never reconnect, and rows orphaned by the crash keep decoding.
+```
+
+---
+
+```text
+pd: survive a peer that goes away, and keep each row in order
+
+Losing the control link was fatal to the decode driver: _unwrap raised,
+and the handler that was meant to tell every live row about it called
+link.send on the very link that had just died, so the second exception
+buried the first and lane.finish never ran -- rows kept their slots
+forever (free dropped to 7 with nobody to decode for).  The listener was
+closed right after the first accept, too, so a peer that came back found
+nothing listening and only a restart of *both* hosts recovered.
+
+A peer going away says nothing about this host's health, so it gets its
+own type (LinkLost) and is answered rather than raised: the decode side
+releases every row it was holding and goes back to accept, which makes
+restarting P alone enough.
+
+The reader's fast path is now refused per row instead of per message
+kind.  busy is a moving state, not an identity, so a token could sit in
+the inbox while a later end for the same row flew past it and retired
+the row, stranding the earlier token as a stray.  A row with nothing
+queued still flies -- that is the whole point of the fast path.
+
+Solo never had either problem: its peer is an in-memory cancel flag that
+cannot vanish.  A cross-host link can, and was being trusted equally.
+```
+
+---
+
+```text
+pd: rebuild the pair domains when a peer comes back
+
+A restarted peer is a new process: it mints fresh root infos, so the comm
+the survivor holds is bound to something that no longer exists.  Re-accepting
+the control link was therefore not enough -- the returning peer's root info
+arrived as a message nobody claimed, and the driver took it for a protocol
+error and died, taking its followers down with it.
+
+The fleet now stands its domains up again on demand.  The driver collects the
+fresh blobs off the control link before pulling the followers in, so a peer
+that dies twice leaves nobody stranded inside a half-finished collective, and
+an unclaimed message is now reported and ignored rather than fatal.
+
+Verified on 1P1D: killing the prefill host and starting it alone brings the
+link back, rebuilds the domains and serves again, with every decode process
+still the one it was (82.6 tps single, 152.3 tps aggregate over four).
+```
+
+---
+
+```text
+pd: hand a row over before prefilling the next one
+
+The prefill host used to post the offer and then dive straight into the
+next admit(), which runs a whole sequence as one indivisible command.
+The peer's READY therefore sat in the socket until that prefill finished,
+and the row it belonged to waited with it: flight time was 0.6s at the
+median and 5.9s at the worst, and the decode host logged 134 slow steps
+because its own batch kept stalling on a recv that nobody had answered.
+
+Wait for the READY right where the offer is made, bounded by
+HANDOFF_SECONDS, and keep serving control messages while waiting -- the
+handler is factored out so both places answer a message the same way.
+The send itself is already asynchronous, so the host only pays the
+round trip: 18ms at the median, 23ms at the worst over 83 handoffs.
+Flight fell to 0.033s median / 0.425s max and the slow steps vanished.
+The timeout never fired in any run, so the fallback stays a safety net
+rather than a path the host actually takes.
+```

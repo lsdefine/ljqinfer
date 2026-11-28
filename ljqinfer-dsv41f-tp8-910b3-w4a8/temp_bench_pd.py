@@ -20,7 +20,7 @@ for _n in dir(MOD):
     if ('KEY' in _n.upper() or 'TOKEN' in _n.upper()) and isinstance(_v, str) and len(_v) > 8:
         KEY = _v
         break
-URL = 'http://127.0.0.1:8001/v1/messages'
+URL = 'http://127.0.0.1:8000/v1/messages'
 SALT = int(time.time()) % 1000000
 VICTIM = ('Write an extremely detailed essay of at least 2000 words on the '
           'history of the steam engine, covering inventors, thermodynamics, '

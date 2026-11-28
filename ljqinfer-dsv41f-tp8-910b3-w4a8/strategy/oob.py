@@ -168,8 +168,43 @@ class OobFleet:
     """
 
     def __init__(self, ctrl, link, lane, lanes, sender):
-        import torch.distributed as dist
         self.lanes, self.sender, self.lane = lanes, sender, lane
+        self.ctrl, self.link, self.pair = ctrl, link, None
+        self.attach()
+
+    def collect(self):
+        """Take the peer's fresh root info off the control link (lane 0).
+
+        Kept apart from `attach` so the driver can fail here -- a peer that
+        never came back -- without having dragged its followers into a
+        half-finished collective.
+        """
+        msg = self.link.recv()
+        if msg.get('kind') != ROOT_INFO_KIND:
+            raise RuntimeError('expected %r on the control link, got %r'
+                               % (ROOT_INFO_KIND, msg.get('kind')))
+        return [base64.b64decode(s) for s in msg['blobs']]
+
+    def rebuild(self, blobs=None):
+        """Stand the domains up again against a peer that is a new process.
+
+        A restarted peer mints new root infos, so the comm we hold is bound
+        to a process that no longer exists: it cannot be mended, only
+        replaced.  Every rank must run this together, which is why it rides
+        an opcode rather than happening behind the driver's back.
+        """
+        if self.pair is not None:
+            try:
+                self.pair.close()
+            except Exception as dead:
+                print('[oob] discarding the old pair: %r' % (dead,), flush=True)
+            self.pair = None
+        self.attach(blobs)
+
+    def attach(self, blobs=None):
+        import torch.distributed as dist
+        ctrl, link = self.ctrl, self.link
+        lane, lanes, sender = self.lane, self.lanes, self.sender
         # The blobs travel the way the hosts are actually wired: every P rank
         # publishes to its own host group, that host's driver carries the whole
         # set across the control socket, and the D driver hands it down to its
@@ -184,11 +219,8 @@ class OobFleet:
         else:
             box = [None]
             if lane == 0:
-                msg = link.recv()
-                if msg.get('kind') != ROOT_INFO_KIND:
-                    raise RuntimeError('expected %r on the control link, got %r'
-                                       % (ROOT_INFO_KIND, msg.get('kind')))
-                box[0] = [base64.b64decode(s) for s in msg['blobs']]
+                # Already in hand when a rebuild collected it up front.
+                box[0] = blobs if blobs is not None else self.collect()
             # Rank zero of this node is the driver that holds the socket; the
             # source is local now, because the world stops at this host.
             dist.broadcast_object_list(box, src=0, group=ctrl)

@@ -5,6 +5,7 @@ in __call__. Caller retains this plan until captured graphs are destroyed and
 in-flight work is complete. Build libdecode_wo_b_cube.so explicitly before startup.
 Caller supplies startup-owned immutable tiling matching X rows.
 """
+from ops.limits import KERNEL_MAX_BATCH, WO_B_ROW_STEP
 import ctypes as C
 from pathlib import Path
 import torch
@@ -20,7 +21,7 @@ def _overlap(a, b):
 
 class WoB:
     _k, _n = 1024, 5120
-    _rows = tuple(range(6,49,6))
+    _rows = tuple(range(WO_B_ROW_STEP, WO_B_ROW_STEP * KERNEL_MAX_BATCH + 1, WO_B_ROW_STEP))
     _library, _entry = "libdecode_wo_b_cube.so", "dec_wo_b_cube"
 
     def __init__(self, x, weight, out, tiling):
@@ -79,7 +80,7 @@ class DraftVocab(WoB):
 
 class MarkovHead(WoB):
     """Draft Markov BF16 [B,256] x [16160,256] -> compact FP32 bias."""
-    _rows = tuple(range(1,9))
+    _rows = tuple(range(1, KERNEL_MAX_BATCH + 1))
     _k, _n = 256, 16160
     _library, _entry = "libdecode_markov_cube.so", "dec_markov_cube"
 

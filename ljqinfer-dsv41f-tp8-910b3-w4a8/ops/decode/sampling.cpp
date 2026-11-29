@@ -47,7 +47,7 @@ extern "C" __global__ __aicore__ void advance_seed(GM_ADDR S){
  DataCopyPad(g,b,DataCopyExtParams{1,4,0,0,0});
 }
 extern "C" int dec_top_p_finish(void* stream,void* cdf,void* ids,void* temp,void* seed,void* out,void* greedy,uint32_t rows,uint32_t n){
- if(!stream||!cdf||!ids||!temp||!seed||!out||!greedy||rows<6||rows>48||rows%6||n!=129280)return -1;
+ if(!stream||!cdf||!ids||!temp||!seed||!out||!greedy||rows<6||rows>96||rows%6||n!=129280)return -1;
  finish_kernel<<<(rows+3)/4,nullptr,stream>>>((uint8_t*)cdf,(uint8_t*)ids,(uint8_t*)temp,(uint8_t*)seed,(uint8_t*)out,(uint8_t*)greedy,rows,n);
  advance_seed<<<1,nullptr,stream>>>((uint8_t*)seed);return 0;
 }

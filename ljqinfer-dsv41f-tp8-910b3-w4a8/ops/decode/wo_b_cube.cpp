@@ -38,7 +38,7 @@ static bool overlap(uintptr_t a, uint64_t na, uintptr_t b, uint64_t nb) {
 }
 extern "C" int dec_wo_b_cube(void* stream, void* x, void* w, void* y,
                              void* tiling, uint32_t m) {
-    if (!x || !w || !y || !tiling || (m<6 || m>48 || m%6)) return -1;
+    if (!x || !w || !y || !tiling || (m<6 || m>96 || m%6)) return -1;
     uintptr_t a=reinterpret_cast<uintptr_t>(x),b=reinterpret_cast<uintptr_t>(w),
               c=reinterpret_cast<uintptr_t>(y),t=reinterpret_cast<uintptr_t>(tiling);
     if ((a|b|c|t)&31) return -2;

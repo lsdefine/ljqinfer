@@ -27,7 +27,7 @@ __global__ __aicore__ void prepare_input(GM_ADDR raw,GM_ADDR q,GM_ADDR ends,GM_A
     }
 }
 extern "C" int dec_w4_prepare(void* stream,void* raw,void* q,void* ends,void* counts,int rows,int k,int experts){
-    if(!stream||!raw||!q||!ends||!counts||rows<1||rows>4608||(k!=288&&k!=5120)||(experts!=128&&experts!=384))return -1;
+    if(!stream||!raw||!q||!ends||!counts||rows<0||(rows==0&&((k!=5120&&k!=320)||experts!=384))||rows>4608||(k!=288&&k!=5120&&!(rows==0&&k==320))||(experts!=128&&experts!=384))return -1;
     if(((uintptr_t)raw|(uintptr_t)q|(uintptr_t)ends|(uintptr_t)counts)&31)return -1;
     int kp=(k+63)/64*64;int blocks=rows+experts/16;if(blocks>80)blocks=80;
     prepare_input<<<blocks,nullptr,stream>>>((uint8_t*)raw,(uint8_t*)q,(uint8_t*)ends,(uint8_t*)counts,rows,k,kp,experts,blocks);return 0;

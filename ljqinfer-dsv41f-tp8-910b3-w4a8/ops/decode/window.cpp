@@ -640,7 +640,7 @@ extern "C" int dec_commit_prefix(void* stream,void* result,void* pos,void* table
  void* descriptors,void* checked,uint32_t batch,uint32_t slots,uint32_t pages,
  uint32_t maxpages,uint32_t page_tokens,uint32_t ring,uint32_t pad,uint32_t max_seq,
  uint32_t windows,uint32_t sources){
- if(!stream||!batch||batch>8||slots<batch||!pages||!maxpages||page_tokens<Q||page_tokens%2||
+ if(!stream||!batch||batch>16||slots<batch||!pages||!maxpages||page_tokens<Q||page_tokens%2||
     ring<144||pad<16||uint64_t(ring)+pad>UINT32_MAX||!max_seq||max_seq>INT32_MAX||
     maxpages!=(uint64_t(max_seq)+page_tokens-1)/page_tokens||windows>43||sources>4||!windows)return -1;
  void* p[]={result,pos,table,descriptors,checked};
@@ -659,7 +659,7 @@ extern "C" int dec_commit_prefix(void* stream,void* result,void* pos,void* table
 // Draft chain uses only row b*6+step. Compact partial/pair outputs.
 extern "C" int dec_draft_greedy_local(void* stream,void* logits,void* partial,
     void* pair,uint32_t batch,uint32_t rank,uint32_t step){
- if(!stream||!batch||batch>8||rank>=GWORLD||step>=5)return -1;
+ if(!stream||!batch||batch>16||rank>=GWORLD||step>=5)return -1;
  void* p[]={logits,partial,pair};
  uint64_t n[]={uint64_t(batch)*Q*GV*4,uint64_t(batch)*GSPLIT*GLANES*4,uint64_t(batch)*2*4};
  int rc=greedy_ranges(p,n,3);if(rc)return rc;
@@ -673,7 +673,7 @@ extern "C" int dec_draft_greedy_local(void* stream,void* logits,void* partial,
 extern "C" int dec_draft_greedy_tp8(void* stream,void* logits,void* partial,void* pair,
     void* gathered,void* greedy,void* comm,DecodeAllGather all_gather,
     uint32_t batch,uint32_t rank,uint32_t world,uint32_t step){
- if(!stream||!comm||!all_gather||!batch||batch>8||rank>=GWORLD||world!=GWORLD||step>=5)return -1;
+ if(!stream||!comm||!all_gather||!batch||batch>16||rank>=GWORLD||world!=GWORLD||step>=5)return -1;
  uint64_t rows=batch;void* p[]={logits,partial,pair,gathered,greedy};
  uint64_t n[]={rows*Q*GV*4,rows*GSPLIT*GLANES*4,rows*2*4,rows*GWORLD*2*4,rows*Q*8};
  int rc=greedy_ranges(p,n,5);if(rc)return rc;

@@ -5,7 +5,7 @@
 #include <vector>
 int main() {
     using namespace matmul_tiling;
-    for (int m=1;m<=8;++m) {
+    for (int m=1;m<=16;++m) {
         MatmulApiTiling api;
         api.SetAType(TPosition::GM, CubeFormat::ND, DataType::DT_BF16, false);
         api.SetBType(TPosition::GM, CubeFormat::ND, DataType::DT_BF16, true);

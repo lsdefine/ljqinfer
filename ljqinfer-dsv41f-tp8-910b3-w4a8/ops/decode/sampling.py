@@ -4,6 +4,7 @@ Persistent B1..4/Q6 graph buffers; bias precedes temperature and truncation.
 Temperature zero retains lowest-ID argmax ties. RNG state is shared across TP
 ranks and advanced once per call. Caller owns stream ordering and input/output.
 """
+from ops.limits import KERNEL_MAX_BATCH
 import ctypes as C
 from pathlib import Path
 import torch
@@ -11,7 +12,7 @@ import torch
 
 class TopPSampler:
     def __init__(self, batch, allocate, parallel, temperature, seed, bias, output):
-        if not 1 <= batch <= 8:
+        if not 1 <= batch <= KERNEL_MAX_BATCH:
             raise ValueError('top-p requires B1..8')
         self.batch, self.rows, self.parallel = batch, batch * 6, parallel
         self.temperature, self.seed, self.bias, self.output = temperature, seed, bias, output

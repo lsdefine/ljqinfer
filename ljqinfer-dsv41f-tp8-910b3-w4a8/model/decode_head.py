@@ -6,6 +6,7 @@ repeatable decode Matmul. Bind workspace before warmup/capture. run() submits
 HC collapse/RMS and vocabulary GEMM on the current NPU stream, allocating no
 storage. Output is borrowed FP32 [B*6,16160], NOT a gathered vocabulary.
 """
+from ops.limits import KERNEL_MAX_BATCH
 import ctypes as C
 from ops.queued import queued
 import math
@@ -32,7 +33,7 @@ class NativeHead:
     def __init__(self, weights, *, batch, hidden, pre, norm_weight, normalized,
                  logits, norm_library, eps, projection_input=None):
         self.projection, self.closed = None, False
-        if (not isinstance(batch, int) or not 1 <= batch <= 8
+        if (not isinstance(batch, int) or not 1 <= batch <= KERNEL_MAX_BATCH
                 or not math.isfinite(eps) or not 0 < eps <= 3.402823466e38
                 or weights.rank not in range(8)):
             raise ValueError('head requires B1..8Q6, TP8 weights and finite epsilon')
@@ -124,7 +125,7 @@ def dspark_resource_specs(batch, weights):
     seed positions are verify_start+q+1; draft positions start+accepted+1..+5.
     Ring slot 0 must already be initialized by the initial prefill handoff.
     """
-    if type(batch) is not int or not 1 <= batch <= 8:
+    if type(batch) is not int or not 1 <= batch <= KERNEL_MAX_BATCH:
         raise ValueError('DSpark supports B1..8Q6')
     r, n = batch*6, batch*18
     bf, fp, ix = torch.bfloat16, torch.float32, torch.int64

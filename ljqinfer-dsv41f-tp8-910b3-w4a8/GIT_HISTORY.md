@@ -6877,3 +6877,71 @@ Flight fell to 0.033s median / 0.425s max and the slow steps vanished.
 The timeout never fired in any run, so the fallback stays a safety net
 rather than a path the host actually takes.
 ```
+
+---
+
+```text
+ops(serve.sh): source ascend-cann9 env like serve_pd.sh; front port 8000
+```
+
+---
+
+```text
+ops: widen compiled decode kernels from B8 to a B16 ceiling
+```
+
+---
+
+```text
+ops: route every batch ceiling through ops.limits.KERNEL_MAX_BATCH
+```
+
+---
+
+```text
+decode: slot capacity is a 4/8/16 choice; derive DECODE_BATCHES from SLOTS
+```
+
+---
+
+```text
+decode: specialize sliding-window KV loads for B8 and B16
+
+B8 full decode: 633.79 -> 645.67 tok/s (six windows per build). B16: 847.67 -> 869.67 tok/s (three windows per build); fixed cohort, no prefill during timing. BF16 parity: five batches x three attention modes. 8K prefill not benchmarked.
+```
+
+---
+
+```text
+decode: gather large-batch indexer inputs directly into vendor layout
+
+A23 TP8 steady decode (no admissions): B8 621.27 -> 658.11 tok/s, B16 853.96 -> 882.20 tok/s. Direct source replay verified. Small batch and non-HCCL use previous path; 8K prefill not measured.
+```
+
+---
+
+```text
+decode: copy B16 indexer scratch at block granularity
+
+TP8 steady decode on A23: baseline 857.75 tok/s at 110.97 ms; B16-only source 875.23 tok/s at 109.07 ms. B1 stays on original path (32.17 ms in final replay); B8 gain inconsistent so not enabled. 8K prefill unmeasured.
+```
+
+---
+
+```text
+decode: quantize B16 routed W13 directly into its grouped GEMM input
+
+No padding for 576x5120 with 384 experts. Keep count conversion; skip redundant INT8 row copies. Checked three real rank-0 layer replays and pure-decode TP8 engine with independent restarts.
+```
+
+---
+
+```text
+decode: emit zero-padded routed activations for B8/B16 W2
+```
+
+---
+
+```text
+serve: tolerate unset shell variables while sourcing Ascend environment
+```

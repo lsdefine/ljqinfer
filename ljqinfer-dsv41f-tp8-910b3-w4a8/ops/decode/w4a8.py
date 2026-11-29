@@ -52,7 +52,8 @@ class W4A8GroupedMatmul:
                  (token_scale, (m,), torch.float32))
         if projected is not out:
             specs += ((projected, (m,n), torch.float16),)
-        if e not in (128,384) or (k,n) not in ((5120,576),(288,5120)) or m <= 0:
+        padded = e == 384 and m in (288,576) and (k,n) == (320,5120)
+        if not padded and (e not in (128,384) or (k,n) not in ((5120,576),(288,5120)) or m <= 0):
             raise ValueError('unsupported decode expert geometry')
         for tensor, shape, dtype in specs:
             if (tuple(tensor.shape)!=shape or tensor.dtype!=dtype
@@ -75,13 +76,15 @@ class W4A8GroupedMatmul:
         self._prepare.argtypes = [P]*5 + [C.c_int]*3
         self._prepare.restype = C.c_int
         self._prepare = queued(self._prepare, self._prepare.argtypes, check_status=True)
+        # TP8 B16 main W13: no K padding; DynamicQuant rewrites the GMM input every replay.
+        direct = padded or (m, k, e) == (576, 5120, 384)
         self._prepare_args = tuple(P(t.data_ptr()) for t in
-                                   (raw_quantized, quantized, ends, counts)) + (m,k,e)
+                                   (raw_quantized, quantized, ends, counts)) + (0 if direct else m,k,e)
         self.handles, self.executors, self.steps = [], [], []
         self.workspace, self.closed, self.workspace_bytes = None, False, 0
         try:
             self._plan('DynamicQuant', [P]*4,
-                       self._tensor(x), P(), self._tensor(raw_quantized),
+                       self._tensor(x), P(), self._tensor(quantized if direct else raw_quantized),
                        self._tensor(token_scale))
             # The prepared HP ABI exposes NZ bytes through an ND INT4 logical
             # descriptor, as the torch_npu int32-packed interface does.

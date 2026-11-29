@@ -11,6 +11,7 @@ import time
 from dataclasses import dataclass, field
 from contextlib import contextmanager
 from model.checkpoint_weights import DeviceWeights
+from ops.limits import KERNEL_MAX_BATCH
 from model.capacity import allocate_past
 from model.thinking import ThinkingBudget, validate_budget
 
@@ -19,9 +20,14 @@ from model.thinking import ThinkingBudget, validate_budget
 CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f_tp8/wcache_1017_nz_v3'
 MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
 RANKS_PER_NODE = 8          # one TP8 engine instance per host
+# Slot capacity of this deployment: 4, 8 or 16. Decode graphs, the KV pool
+# and the continuous-batching width all follow it; the compiled kernels cap
+# it at ops/limits.KERNEL_MAX_BATCH. B16 leaves under 1 GiB free per card.
 POOL_TOKENS, SLOTS, MAX_SEQ = 3 << 19, 8, 1 << 20
 CHUNK, REPLAY, MAX_BATCH = 8192, 128, SLOTS
-DECODE_BATCHES = (1, 2, 4, 8)
+if SLOTS not in (4, 8, 16) or SLOTS > KERNEL_MAX_BATCH:
+    raise ValueError(f'SLOTS={SLOTS} must be 4, 8 or 16 and at most {KERNEL_MAX_BATCH}')
+DECODE_BATCHES = tuple(b for b in (1, 2, 4, 8, 16) if b <= SLOTS)
 COLD_NAMESPACE = 'dsv41f-1017-w4a8-tp8'
 COLD_CACHE_BYTES = 50 << 30
 

@@ -4,6 +4,7 @@ Caller owns weights, scratch and canonical history. Source retains CANN
 descriptors and VendorSelect storage until captured graphs are destroyed.
 run(workspace, rope_table, attention_library) does not commit Past.
 """
+from ops.limits import KERNEL_MAX_BATCH
 import math
 from types import MappingProxyType
 
@@ -18,10 +19,10 @@ def source_resource_specs(*, batch, ratio, score_width, reindex=False):
     from this scratch declaration. Reindex borrows the full source's pending
     rows; the builder must retain these until its last reuse consumer.
     """
-    if (type(batch) is not int or not 1 <= batch <= 8 or ratio not in (1, 2)
+    if (type(batch) is not int or not 1 <= batch <= KERNEL_MAX_BATCH or ratio not in (1, 2)
             or type(score_width) is not int or not 0 < score_width <= 1048576
             or score_width % 8):
-        raise ValueError('source requires B1..B8, ratio 1/2 and fixed aligned score width')
+        raise ValueError(f'source requires B1..B{KERNEL_MAX_BATCH}, ratio 1/2 and fixed aligned score width')
     r = batch * 6
     specs = dict(hidden=((r,5120),'bfloat16'),
         slots=((batch,),'int64'), start=((batch,),'int64'), active=((batch,),'int64'),

@@ -3,6 +3,7 @@
 Build owns storage/descriptors only; canonical weights, Past and TP communicator
 remain borrowed. All production verification uses startup-captured B1/B2/B4/B8 graphs.
 """
+from ops.limits import KERNEL_MAX_BATCH
 import ctypes as C
 from pathlib import Path
 from model.decode_ops import native
@@ -42,7 +43,7 @@ class NativeDecode:
         from model.decode_engram import DecodeHash
         batches = tuple(batches)
         if (1 not in batches or len(set(batches)) != len(batches)
-                or any(type(b) is not int or not 1 <= b <= 8 for b in batches)
+                or any(type(b) is not int or not 1 <= b <= KERNEL_MAX_BATCH for b in batches)
                 or max(batches) > past.n_slots or not 6 <= capacity <= past.max_seq
                 or parallel.world != 8 or parallel.rank != weights.rank
                 or parallel.device != weights.device or not budget_bytes > 0):
@@ -843,7 +844,7 @@ class TargetLayer:
         from ops.decode.w4a8 import W4A8GroupedMatmul
         from ops.decode.wo_b import WoB
         from ops.decode.hc_project import HCProject
-        if not 1 <= batch <= 8 or not 0 <= layer < config['n_layers']:
+        if not 1 <= batch <= KERNEL_MAX_BATCH or not 0 <= layer < config['n_layers']:
             raise ValueError('invalid fixed target layer')
         if parallel.world != 8 or x.device != parallel.device:
             raise ValueError('target layer requires its owning TP8 device')
@@ -960,7 +961,7 @@ class TargetLayer:
             self.bias = weight(prefix+'ffn.gate.bias',fp)
             rows = alloc((pairs,5120),name='expert_rows')
             hidden = alloc((pairs,576),torch.float16,name='expert_hidden')
-            activated = alloc((pairs,288),name='expert_activated')
+            activated = alloc((pairs,320 if pairs in (288,576) else 288),name='expert_activated')
             down = alloc((pairs,5120),torch.float16,name='expert_down')
             ends = alloc((384,),i64,name='expert_ends')
             if prepare_routed_scale is None:
@@ -1079,7 +1080,7 @@ class TargetLayer:
         native(self.norm, 'dec_dispatch', (t['x'],t['ids'],t['probabilities'],first.storage[0],
                t['sorted_probability'],t['inverse'],first.storage[3]), b)
         first(ws)
-        native(self.norm, 'dec_routed_act', (first.storage[2],t['sorted_probability'],second.storage[0]), b)
+        native(self.norm, 'dec_routed_act_padded' if b in (8,16) else 'dec_routed_act', (first.storage[2],t['sorted_probability'],second.storage[0]), b)
         second(ws)
         native(self.norm, 'dec_routed_combine', (second.storage[2],t['inverse'],t['out']), b)
         main.wait_event(done)

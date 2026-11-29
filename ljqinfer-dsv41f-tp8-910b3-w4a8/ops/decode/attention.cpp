@@ -169,14 +169,13 @@ template<int G> struct TargetAttentionTile {
     }
 };
 
-template<int RATIO> __global__ __aicore__ void swa_q6(GM_ADDR qp,GM_ADDR rp,GM_ADDR np,
+template<int RATIO, int G, bool SEG> __global__ __aicore__ void swa_q6(GM_ADDR qp,GM_ADDR rp,GM_ADDR np,
         GM_ADDR slp,GM_ADDR stp,GM_ADDR ap,GM_ADDR sp,GM_ADDR op,
         int batch,int heads,int slots,int mod,int pad,int blocks,
         GM_ADDR gp,GM_ADDR ptp,GM_ADDR cp,GM_ADDR ip,
         int pages,int maxpages,int rpp) {
     cache(slp);cache(stp);cache(ap);
     if constexpr(RATIO>0) { cache(ptp);cache(ip); }
-    constexpr int G = HEADGROUP;
     using T = TargetAttentionTile<G>;
     T v;
     auto sl=(__gm__ int64_t*)slp;auto start=(__gm__ int64_t*)stp;
@@ -195,7 +194,21 @@ template<int RATIO> __global__ __aicore__ void swa_q6(GM_ADDR qp,GM_ADDR rp,GM_A
             for(int tile=0;tile<128+(RATIO?512:0);tile+=T::K) {
                 int n=0, run_rows=0, run_offset=0;
                 __gm__ bfloat16_t* run=nullptr;
-                for(int j=tile;j<tile+T::K;++j) {
+                // SWA rows are consecutive, except at ring wrap and pending boundary.
+                if(SEG && tile<128) {
+                    int64_t k=pos-127+tile, end=k+T::K;
+                    if(k<0) k=0;
+                    if(k<end && k<base) {
+                        int off=int(k%mod), rows=int((end<base?end:base)-k);
+                        int first=rows<mod-off?rows:mod-off;
+                        auto ring=(__gm__ bfloat16_t*)rp+(slot*(pad+mod)+pad)*512;
+                        v.load_run(ring+off*512,0,first);
+                        if(rows>first) v.load_run(ring,first,rows-first);
+                        k+=rows; n+=rows;
+                    }
+                    if(k<end) { int len=int(end-k); v.load_run((__gm__ bfloat16_t*)np+
+                        (int64_t(b)*6+k-base)*512,n,len); n+=len; }
+                } else for(int j=tile;j<tile+T::K;++j) {
                     __gm__ bfloat16_t* row=nullptr;
                     if(j<128) {
                         int64_t k=pos-127+j;
@@ -239,18 +252,36 @@ template<int RATIO> __global__ __aicore__ void swa_q6(GM_ADDR qp,GM_ADDR rp,GM_A
         v.store((__gm__ bfloat16_t*)op+qrow*512, ge);
     }
 }
+// Select the specialization at graph construction; replay has no host branch.
+template<int R, int G, bool SEG=(G==4)>
+static inline void launch_attention(void* stream, void* q, void* ring, void* pending,
+        void* slots, void* start, void* active, void* sink, void* out,
+        int batch, int heads, int nslots, int modulus, int pad,
+        void* bank, void* table, void* cp, void* ids, int pages, int maxpages, int rpp) {
+    int blocks=(batch*6*((heads+G-1)/G)+1)/2; if(blocks>40)blocks=40;
+    swa_q6<R,G,SEG><<<(2*blocks),nullptr,stream>>>((uint8_t*)q,(uint8_t*)ring,(uint8_t*)pending,
+        (uint8_t*)slots,(uint8_t*)start,(uint8_t*)active,(uint8_t*)sink,(uint8_t*)out,
+        batch,heads,nslots,modulus,pad,blocks,(uint8_t*)bank,(uint8_t*)table,(uint8_t*)cp,
+        (uint8_t*)ids,pages,maxpages,rpp);
+}
+
+template<int R, typename... Args>
+static inline void dispatch_attention(int batch, int heads, Args... args) {
+    if(batch==16 && heads==8) launch_attention<R,4>(args...);
+    else if(batch==8 && heads==8) launch_attention<R,2,true>(args...);
+    else launch_attention<R,HEADGROUP>(args...);
+}
+
 extern "C" int dec_swa_q6(void* stream,void* q,void* ring,void* pending,
         void* slots,void* start,void* active,void* sink,void* out,
         int batch,int heads,int nslots,int modulus,int pad) {
-    if(batch<1||batch>8||heads<1||heads>128||nslots<batch||modulus<128||pad<0)return -1;
+    if(batch<1||batch>16||heads<1||heads>128||nslots<batch||modulus<128||pad<0)return -1;
     void* ptrs[]={q,ring,pending,slots,start,active,sink,out};
     for(auto ptr:ptrs)if(!ptr||(uintptr_t(ptr)&31))return -1;
     // All ranges are caller-validated disjoint; in-place attention is forbidden.
     for(int i=0;i<7;++i)if(out==ptrs[i])return -1;
-    int blocks=(batch*6*((heads+HEADGROUP-1)/HEADGROUP)+1)/2;if(blocks>40)blocks=40;
-    swa_q6<0><<<(2*blocks),nullptr,stream>>>((uint8_t*)q,(uint8_t*)ring,(uint8_t*)pending,
-        (uint8_t*)slots,(uint8_t*)start,(uint8_t*)active,(uint8_t*)sink,(uint8_t*)out,
-        batch,heads,nslots,modulus,pad,blocks,nullptr,nullptr,nullptr,nullptr,0,0,0);
+    dispatch_attention<0>(batch,heads,stream,q,ring,pending,slots,start,active,sink,out,
+            batch,heads,nslots,modulus,pad,nullptr,nullptr,nullptr,nullptr,0,0,0);
     return 0;
 }
 
@@ -266,22 +297,15 @@ extern "C" int dec_csa_q6(void* stream,void* q,void* ring,void* pending,
         void* bank,void* table,void* compressed_pending,void* ids,
         int batch,int heads,int nslots,int modulus,int pad,
         int pages,int maxpages,int rpp,int ratio) {
-    if(batch<1||batch>8||heads<1||heads>128||nslots<batch||modulus<128||pad<0
+    if(batch<1||batch>16||heads<1||heads>128||nslots<batch||modulus<128||pad<0
        ||pages<1||maxpages<1||rpp<1||(ratio!=1&&ratio!=2))return -1;
     void* ptrs[]={q,ring,pending,slots,start,active,sink,bank,table,compressed_pending,ids,out};
     for(auto ptr:ptrs)if(!ptr||(uintptr_t(ptr)&31))return -1;
     for(int i=0;i<11;++i)if(out==ptrs[i])return -1;
-    int blocks=(batch*6*((heads+HEADGROUP-1)/HEADGROUP)+1)/2;if(blocks>40)blocks=40;
-    if(ratio==1)
-        swa_q6<1><<<(2*blocks),nullptr,stream>>>((uint8_t*)q,(uint8_t*)ring,(uint8_t*)pending,
-            (uint8_t*)slots,(uint8_t*)start,(uint8_t*)active,(uint8_t*)sink,(uint8_t*)out,
-            batch,heads,nslots,modulus,pad,blocks,(uint8_t*)bank,(uint8_t*)table,
-            (uint8_t*)compressed_pending,(uint8_t*)ids,pages,maxpages,rpp);
-    else
-        swa_q6<2><<<(2*blocks),nullptr,stream>>>((uint8_t*)q,(uint8_t*)ring,(uint8_t*)pending,
-            (uint8_t*)slots,(uint8_t*)start,(uint8_t*)active,(uint8_t*)sink,(uint8_t*)out,
-            batch,heads,nslots,modulus,pad,blocks,(uint8_t*)bank,(uint8_t*)table,
-            (uint8_t*)compressed_pending,(uint8_t*)ids,pages,maxpages,rpp);
+    if(ratio==1) dispatch_attention<1>(batch,heads,stream,q,ring,pending,slots,start,active,sink,out,
+            batch,heads,nslots,modulus,pad,bank,table,compressed_pending,ids,pages,maxpages,rpp);
+    else dispatch_attention<2>(batch,heads,stream,q,ring,pending,slots,start,active,sink,out,
+            batch,heads,nslots,modulus,pad,bank,table,compressed_pending,ids,pages,maxpages,rpp);
     return 0;
 }
 
@@ -333,7 +357,7 @@ __global__ __aicore__ void decode_kv_qdq_kernel(GM_ADDR xp,GM_ADDR yp,int N,int 
 }
 
 extern "C" int dec_kv_qdq(void* stream,void* x,void* y,int batch) {
-    if(batch<1||batch>8||!x||!y||(uintptr_t(x)&31)||(uintptr_t(y)&31))return -1;
+    if(batch<1||batch>16||!x||!y||(uintptr_t(x)&31)||(uintptr_t(y)&31))return -1;
     uintptr_t a=uintptr_t(x),b=uintptr_t(y);uint64_t bytes=uint64_t(batch)*6*512*2;
     if(a!=b&&(a<b?b-a:a-b)<bytes)return -1;
     int blocks=(batch*6+1)/2;
@@ -408,7 +432,7 @@ __global__ __aicore__ void source_pool(GM_ADDR vp,GM_ADDR sp,GM_ADDR cvp,GM_ADDR
 }
 extern "C" int dec_source_pool(void* stream,void* values,void* gates,void* carry_values,
         void* carry_scores,void* slots,void* start,void* active,void* out,int batch,int ratio,int nslots) {
-    if(batch<1||batch>8||(ratio!=1&&ratio!=2)||nslots<batch)return -1;
+    if(batch<1||batch>16||(ratio!=1&&ratio!=2)||nslots<batch)return -1;
     void* ps[]={values,slots,start,active,out};for(auto p:ps)if(!p||(uintptr_t(p)&31))return -1;
     if(ratio==2) {void* qs[]={gates,carry_values,carry_scores};for(auto p:qs)if(!p||(uintptr_t(p)&31))return -1;}
     int blocks=(batch*6+1)/2;
@@ -565,7 +589,7 @@ __global__ __aicore__ void source_scores(GM_ADDR qp,GM_ADDR wp,GM_ADDR bankp,GM_
 extern "C" int dec_source_scores(void* stream,void* q,void* weight,void* bank,void* table,
         void* pending,void* slots,void* start,void* active,void* out,void* logits,
         int batch,int ratio,int width,int nslots,int pages,int maxpages,int rpp,int npmax) {
-    if(batch<1||batch>8||(ratio!=1&&ratio!=2)||width<8||width>1048576||width%8||
+    if(batch<1||batch>16||(ratio!=1&&ratio!=2)||width<8||width>1048576||width%8||
         nslots<batch||pages<1||maxpages<1||rpp<1||npmax<1||int64_t(npmax)*rpp<int64_t(width)||int64_t(width)>int64_t(maxpages)*rpp)return -1;
     void* ps[]={q,weight,bank,table,pending,slots,start,active,out,logits};for(auto p:ps)if(!p||(uintptr_t(p)&31))return -1;
     int blocks=40;
@@ -893,7 +917,7 @@ __global__ __aicore__ void sel_p4(GM_ADDR sp,GM_ADDR slp,GM_ADDR stp,GM_ADDR ap,
 }
 extern "C" int dec_source_select(void* stream,void* scores,void* slots,void* start,void* active,
         void* out,void* workspace,int batch,int ratio,int width,int nslots) {
-    if(batch<1||batch>8)return -1;
+    if(batch<1||batch>16)return -1;
     if(ratio!=1&&ratio!=2)return -1;
     if(width<8||width>1048576||width%8)return -1;
     if(nslots<batch)return -1;

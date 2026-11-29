@@ -5,6 +5,7 @@ slot/start/active/reserved; result is slot/start/accepted/next/active/error/0/0.
 prepare/embed precede target inference; accept runs AFTER target greedy output.
 No allocation, upload, communication or capture is hidden in these leaves.
 """
+from ops.limits import KERNEL_MAX_BATCH
 import ctypes as C
 from ops.queued import queued
 
@@ -24,7 +25,7 @@ def commit_resource_specs(batch, windows, sources):
     checked is the output receipt; col5 is a batch-wide error, not a host read.
     No hidden workspace. Descriptor tensors stay immutable after upload.
     """
-    if (type(batch) is not int or not 1 <= batch <= 8
+    if (type(batch) is not int or not 1 <= batch <= KERNEL_MAX_BATCH
             or type(windows) is not int or not 1 <= windows <= 43
             or type(sources) is not int or not 0 <= sources <= 4):
         raise ValueError('commit requires B1..8, 1..43 windows, 0..4 full sources')

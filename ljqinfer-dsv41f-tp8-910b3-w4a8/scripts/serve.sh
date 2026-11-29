@@ -12,9 +12,12 @@ LOGS=/data/logs
 ENGINE_LOG=$LOGS/engine_serve.log
 FRONT_LOG=$LOGS/api_front.log
 ENGINE_URL=http://127.0.0.1:62001/health
-FRONT_PORT=8001
+FRONT_PORT=8000
+ENV_SH=/data/apps/ascend-cann9/env.sh
 
 start_engine() {
+  # Vendor env scripts reference optional, unset shell variables.
+  set +u; . "$ENV_SH" || return 1; set -u
   mkdir -p "$LOGS"
   cd "$ROOT" || exit 1
   TASK_QUEUE_ENABLE=${LJQ_TQE:-1} OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 PYTHONPATH="$ROOT" \
@@ -29,6 +32,8 @@ start_engine() {
 }
 
 start_front() {
+  # Vendor env scripts reference optional, unset shell variables.
+  set +u; . "$ENV_SH" || return 1; set -u
   cd "$ROOT" || exit 1
   PYTHONPATH="$ROOT" setsid nohup python3 -m server.server > "$FRONT_LOG" 2>&1 < /dev/null &
   for _ in $(seq 1 20); do

@@ -20,7 +20,7 @@
 using namespace AscendC;
 KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
 namespace {
-constexpr uint32_t Q=6, MAX_BATCH=8, SMALL_DISPATCH_BATCH=4, MAX_ROW_BATCH=128, MAX_N=5120, MAX_BLOCKS=40;
+constexpr uint32_t Q=6, MAX_BATCH=16, SMALL_DISPATCH_BATCH=4, MAX_ROW_BATCH=128, MAX_N=5120, MAX_BLOCKS=40;
 inline bool aligned(const void* p) { return p && !(uintptr_t(p)&31); }
 inline bool overlap(const void* a, uint64_t an, const void* b, uint64_t bn) {
     uintptr_t x=uintptr_t(a), y=uintptr_t(b);
@@ -606,7 +606,7 @@ extern "C" int dec_dispatch(void* stream,const void* x,const void* ids,
 // Grouped expert activation: FP16 [B*36,576], FP32 probability[B*36]
 // Input rounds through BF16 exactly as the former standalone cast.
 // -> BF16 [B*36,288]. Probability precedes the final output BF16 round.
-extern "C" __global__ __aicore__ void decode_routed_act_kernel(
+template<bool Pad> __global__ __aicore__ void decode_routed_act_kernel(
     GM_ADDR H,GM_ADDR P,GM_ADDR Y,uint32_t rows,uint32_t blocks){
     if(GetBlockIdx()>=blocks)return;
     constexpr int32_t K=288,R=8,N=K*R;
@@ -639,7 +639,11 @@ extern "C" __global__ __aicore__ void decode_routed_act_kernel(
         Div(g,g,t,count);PipeBarrier<PIPE_V>();Mul(g,g,u,count);PipeBarrier<PIPE_V>();
         for(uint16_t j=0;j<active;++j)Muls(g[j*K],g[j*K],prob.GetValue(j),K);
         PipeBarrier<PIPE_V>();Cast(b,g,RoundMode::CAST_RINT,count);PipeBarrier<PIPE_ALL>();
-        DataCopy(gy[uint64_t(row)*K],b,count);PipeBarrier<PIPE_ALL>();
+        if constexpr(Pad){
+            auto zeros=bt.Get<uint16_t>();Duplicate(zeros,(uint16_t)0,active*32);PipeBarrier<PIPE_ALL>();
+            DataCopy(gy[uint64_t(row)*320],b,DataCopyParams{active,18,0,2});
+            DataCopy(gy[uint64_t(row)*320+K],zeros.ReinterpretCast<bfloat16_t>(),DataCopyParams{active,2,0,18});
+        }else DataCopy(gy[uint64_t(row)*K],b,count);PipeBarrier<PIPE_ALL>();
     }
 }
 extern "C" int dec_routed_act(void* stream,const void* hidden,const void* probability,
@@ -649,7 +653,18 @@ extern "C" int dec_routed_act(void* stream,const void* hidden,const void* probab
     if(overlap(out,rows*288*2,hidden,rows*576*2)||
        overlap(out,rows*288*2,probability,rows*4))return -1;
     uint32_t blocks=blocks_for(uint32_t((rows+7)/8));
-    decode_routed_act_kernel<<<blocks,nullptr,stream>>>((uint8_t*)hidden,
+    decode_routed_act_kernel<false><<<blocks,nullptr,stream>>>((uint8_t*)hidden,
+        (uint8_t*)probability,(uint8_t*)out,uint32_t(rows),blocks);return 0;
+}
+
+extern "C" int dec_routed_act_padded(void* stream,const void* hidden,const void* probability,
+                               void* out,uint32_t batch){
+    if(!stream||(batch!=8 && batch!=16)||!aligned(hidden)||!aligned(probability)||!aligned(out))return -1;
+    uint64_t rows=uint64_t(batch)*Q*6;
+    if(overlap(out,rows*320*2,hidden,rows*576*2)||
+       overlap(out,rows*320*2,probability,rows*4))return -1;
+    uint32_t blocks=blocks_for(uint32_t((rows+7)/8));
+    decode_routed_act_kernel<true><<<blocks,nullptr,stream>>>((uint8_t*)hidden,
         (uint8_t*)probability,(uint8_t*)out,uint32_t(rows),blocks);return 0;
 }
 

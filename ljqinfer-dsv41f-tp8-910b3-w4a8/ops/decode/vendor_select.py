@@ -20,6 +20,7 @@ below start//ratio addresses a committed bank row; later ids address
 pending row id-start//ratio.  No remapping, no post pass.
 """
 
+from ops.limits import KERNEL_MAX_BATCH
 import ctypes as C
 from ops.queued import queued
 
@@ -45,8 +46,8 @@ class VendorSelect:
         rpp, width = bank.shape[1], bank.shape[2]
         if width != dim or rpp % block:
             raise ValueError('vendor selection needs block aligned pages of index rows')
-        if not 0 < batch <= 8 or rows != 6 or table.ndim != 2:
-            raise ValueError('vendor selection needs B1..B8 with six query rows')
+        if not 0 < batch <= KERNEL_MAX_BATCH or rows != 6 or table.ndim != 2:
+            raise ValueError(f'vendor selection needs B1..B{KERNEL_MAX_BATCH} with six query rows')
         # Caller excludes the trailing scratch pages from the live page allocator.
         if (type(scratch_pages) is not int or not 1 <= scratch_pages < bank.shape[0]
                 or scratch_pages * (rpp // block) < 2 * batch
@@ -144,9 +145,16 @@ class VendorSelect:
         # A block past the committed rows may sit in a page the slot never
         # got; its table entry is unset, so clamp before reading the bank.
         phys = self.block_table.gather(1, pair).long().clamp_(0, self.total_blocks - 1)
-        src = (phys[:, :, None] * block + self._lane[None, None, :]).reshape(-1)
-        torch.index_select(self.flat, 0, src, out=self.staging)
-        self.flat.index_copy_(0, self._dst, self.staging)
+        if batch == 16:
+            # Reserved scratch blocks for this batch are consecutive.
+            dst = self.flat.narrow(0, self.scratch * block, batch * 2 * block)
+            torch.index_select(self.flat.view(-1, block * self.dim), 0, phys.reshape(-1),
+                               out=self.staging.view(-1, block * self.dim))
+            dst.copy_(self.staging)
+        else:
+            src = (phys[:, :, None] * block + self._lane[None, None, :]).reshape(-1)
+            torch.index_select(self.flat, 0, src, out=self.staging)
+            self.flat.index_copy_(0, self._dst, self.staging)
         head = self._scratch_pair * block + (start - first * block)
         self.flat.index_copy_(0, (head[:, None] + self._row[None, :]).reshape(-1),
                               self.pending[:, :self.rows // self.ratio].reshape(-1, self.dim))
@@ -175,12 +183,24 @@ class VendorSelect:
                     raise RuntimeError(f'vendor selection HcclAllGather failed: {rc}')
             q = self.gather_q.view(self.world, batch, rows, local, self.dim)
             w = self.gather_w.view(self.world, batch, rows, local)
-            self.query.copy_(q.permute(1, 2, 0, 3, 4).reshape(batch, rows, -1, self.dim))
-            self.weight.copy_(w.permute(1, 2, 0, 3).reshape(batch, rows, -1))
+            if batch >= 8:
+                # Write the vendor launch layout directly, without a contiguous reshape temporary.
+                if self.ratio == 1:
+                    self.pq.view(batch, rows, self.world, local, self.dim).copy_(q.permute(1, 2, 0, 3, 4))
+                    self.pw.view(batch, rows, self.world, local).copy_(w.permute(1, 2, 0, 3))
+                else:
+                    n = rows // self.ratio
+                    self.pq.view(batch, self.ratio, n, self.world, local, self.dim).copy_(
+                        q.view(self.world, batch, n, self.ratio, local, self.dim).permute(1, 3, 2, 0, 4, 5))
+                    self.pw.view(batch, self.ratio, n, self.world, local).copy_(
+                        w.view(self.world, batch, n, self.ratio, local).permute(1, 3, 2, 0, 4))
+            else:
+                self.query.copy_(q.permute(1, 2, 0, 3, 4).reshape(batch, rows, -1, self.dim))
+                self.weight.copy_(w.permute(1, 2, 0, 3).reshape(batch, rows, -1))
         else:
             self.query.copy_(iq.view(batch, rows, -1, self.dim))
             self.weight.copy_(head_weight.view(batch, rows, -1))
-        if self.ratio == 2:
+        if self.ratio == 2 and (batch < 8 or self._gather is None):
             n = rows // self.ratio
             self.pq.view(batch, self.ratio, n, self.heads, self.dim).copy_(
                 self.query.view(batch, n, self.ratio, self.heads, self.dim).transpose(1, 2))

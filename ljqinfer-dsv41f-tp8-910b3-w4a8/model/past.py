@@ -15,6 +15,7 @@ Uncommitted speculative rows may remain in rings/pools: absolute ``pos`` is the
 visibility authority.  A reference transaction restores overwritten ring history and compressor carry
 when a speculative step commits a prefix. This module is not a GPU hot path.
 """
+from ops.limits import KERNEL_MAX_BATCH
 from dataclasses import dataclass, field
 from typing import Dict, List, Mapping, Optional, Tuple
 
@@ -202,7 +203,7 @@ class SourcePast:
         # uncommitted rows there, so a reader can see them in page form
         # while canonical history stays untouched.
         self.index_pool = PagedPool(pt, ratio, index_dim, device, index_dtype,
-                                    reserve=max(1,(2*min(8,pt.n_slots)*128 + pt.page_tokens//ratio-1)//(pt.page_tokens//ratio)))
+                                    reserve=max(1,(2*min(KERNEL_MAX_BATCH,pt.n_slots)*128 + pt.page_tokens//ratio-1)//(pt.page_tokens//ratio)))
         if ratio > 1:
             # Canonical committed residuals: absolute position % (2*ratio).
             # Verify reads this ring without publishing rejected rows;

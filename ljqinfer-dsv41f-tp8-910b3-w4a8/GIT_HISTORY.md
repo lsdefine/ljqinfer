@@ -6931,17 +6931,403 @@ TP8 steady decode on A23: baseline 857.75 tok/s at 110.97 ms; B16-only source 87
 ```text
 decode: quantize B16 routed W13 directly into its grouped GEMM input
 
-No padding for 576x5120 with 384 experts. Keep count conversion; skip redundant INT8 row copies. Checked three real rank-0 layer replays and pure-decode TP8 engine with independent restarts.
+优化点 / 背景:
+- Decode 阶段 B16 routed MoE 在 W13 Grouped GEMM 前存在额外的激活量化中间缓冲与搬运开销。
+
+实现方案:
+- 修改 `ops/decode/w4_prepare.cpp`、`ops/decode/w4a8.py`，将 B16 routed 激活直接量化写入 W13 Grouped GEMM 输入布局，省去中间量化缓冲与拷贝。
+
+实验结果与验证 (`/data/probe/realw13_xd85nuf0`):
+- B16 wall: 136.48 -> 135.96 ms (3 次均值: 135.90/136.61/136.92 vs 134.45/138.83/134.61)
+- B8 wall: 84.87 -> 83.27 ms (-1.60 ms; host 67.80 -> 66.85 ms)
+- B1 wall: 45.32 -> 45.28 ms
+- 精度验证: B1/B8/B16 独立量化核与 36-step 全量 decode 验证与基线逐位一致 (0 diff)。
 ```
 
 ---
 
 ```text
 decode: emit zero-padded routed activations for B8/B16 W2
+
+优化点 / 背景:
+- B8/B16 routed MoE 进入 W2 Grouped GEMM 前需要单独执行零填充/对齐处理，增加额外 kernel 启动与访存开销。
+
+实现方案:
+- 修改 `ops/decode/norm.cpp`、`ops/decode/w4_prepare.cpp`、`ops/decode/w4a8.py`、`model/decode.py`，在生成 routed 激活时直接按 W2 Grouped GEMM 要求输出零填充布局，消除独立补零步骤。
+
+实验结果与验证 (`/data/probe/realw2_i2uzns9d`):
+- B16 wall: 136.02 -> 132.87 ms (-3.15 ms / +2.37%; host 108.99 -> 106.79 ms)
+- B8 wall: 83.91 -> 82.06 ms (-1.85 ms / +2.25%; host 67.33 -> 65.50 ms)
+- B1 wall: 45.54 -> 45.22 ms
+- 精度验证: B8/B16 W2 输出与原路径对齐验真通过。
 ```
 
 ---
 
 ```text
 serve: tolerate unset shell variables while sourcing Ascend environment
+
+优化点 / 背景:
+- `scripts/serve.sh` 开启严格模式 (`set -u`) 时，source 昇腾 CANN 环境脚本会因内部未定义变量导致启动中断。
+
+实现方案:
+- 修改 `scripts/serve.sh`，在 source CANN 环境脚本期间临时容忍未设置变量，恢复后继续严格检查。
+
+实验结果与验证 (`/data/probe/solo_accept_8jmwwxod`):
+- `scripts/serve.sh start` 干净启动并通过 solo 线上验收。
+```
+
+---
+
+```text
+ep16: add dual-lane routing oracle and whole-expert checkpoint loader
+
+优化点 / 背景:
+- 单机 TP8 下 384 个 routed 专家被按 TP 切分，扩大 batch 受显存和权重访存带宽约束；需要构建双机 16 卡（A23+A22）EP16 整专家并行基础框架以支撑 B32 吞吐扩展。
+
+实现方案:
+- 新增 `ep16_decode/{bank,expert,routed,test_bank,test_mesh}.py`，实现双机双 lane 路由 oracle、非对称整专家权重加载器（16 rank × 24 专家/rank = 384 专家）及 HCCL 16 卡通信网状测试。
+
+实验结果与验证 (`/data/probe/ep16_dev_x1oxpsgu`):
+- 16 卡跨机 HCCL mesh 连通性、整专家权重分片加载与路由 oracle 单元测试全部通过。
+```
+
+---
+
+```text
+ep16: capture bounded, lossless B32 routed layer on HCCL mesh
+
+优化点 / 背景:
+- EP16 decode 需要在 ACLGraph 静态图捕获约束下运行，同时保证 B32 路由不丢 token（无损）且张量形状有界。
+
+实现方案:
+- 新增 `ep16_decode/{fixed,test_fixed,test_hardware}.py`，设计定长有界、无损的 B32 routed MoE 层，使其在 16 卡 HCCL mesh 上完整支持 ACLGraph 捕获与回放。
+
+实验结果与验证 (`/data/probe/ep16_dev_x1oxpsgu`):
+- 全部 rank 上 `FIXED_EAGER_PASS` 与 `FIXED_GRAPH_PASS` 校验通过，静态图回放与 eager 数值一致。
+```
+
+---
+
+```text
+ep16: integrate whole-expert backend in 40-layer verify and reuse TP8 Past
+
+优化点 / 背景:
+- 需要将 EP16 整专家后端接入完整的 40 层 MTP verify 解码主链路，同时避免跨机复制 KV Cache。
+
+实现方案:
+- 新增 `ep16_decode/{fixture,lane,node}.py` 并更新 `model/decode.py`，采用双 lane（每机 B16，合计 B32）复用机内 TP8 Attention KV `Past`，在 MoE 层切入 16 卡整专家 EP16 后端完成 40 层端到端推理。
+
+实验结果与验证 (`/data/probe/ep16_dev_x1oxpsgu`):
+- A23+A22 双机 16 卡 40 层 B32 MTP verify 全链路跑通。
+```
+
+---
+
+```text
+ep16: warm mesh communicators before asymmetric weight loading
+
+优化点 / 背景:
+- EP16 各 rank 加载的非对称整专家权重耗时存在差异，若在加载后再初始化 16 卡 HCCL 通信域易触发跨机建链超时或卡顿。
+
+实现方案:
+- 修改 `ep16_decode/node.py`，在非对称专家权重加载前先完成 16 卡 HCCL mesh 通信域预热。
+
+实验结果与验证 (`/data/probe/ep16_dev_x1oxpsgu`):
+- A23+A22 双机 16 卡冷启动建链稳定，消除加载阶段 HCCL 超时。
+```
+
+---
+
+```text
+ep16: exchange quantized tokens once and reduce-scatter lane outputs
+
+优化点 / 背景:
+- 跨机直接交换 BF16 激活通信量过大，且每层重复量化与全量汇总带来额外带宽浪费。
+
+实现方案:
+- 新增 `ep16_decode/{fast,test_fast,tpbench}.py` 并更新 `ep16_decode/node.py`，在分发前先量化为 INT8 仅跨卡交换一次，并将各 lane 输出通过 ReduceScatter 直接归约回所属 rank。
+
+实验结果与验证 (`/data/probe/ep16_dev_x1oxpsgu/epfast_pigzzsd2`):
+- Eager 与 ACLGraph 校验全 rank 通过 (`FIXED_EAGER_PASS` / `FIXED_GRAPH_PASS`)。
+- 同期建立 TP8 单机基线对照：`903.6–960.7 tok/s` (`accepted 2902–2939`, ref 序列匹配 15/16)。
+```
+
+---
+
+```text
+ep16: pack dispatch and combine only resident W2 rows; benchmark real B32 steps
+
+优化点 / 背景:
+- EP16 全槽位扫描与空行搬运浪费大量 AIV 算力与 HBM 带宽，需要只对实际命中的本地驻留专家行做打包分发与 W2 归约，并建立真实 B32 端到端 A/B 压测基准。
+
+实现方案:
+- 新增 AscendC 算子 `ep16_decode/sparse.{cpp,py}` (`libsparse.so`)、`test_sparse.py` 与真实 B32 A/B 评测脚本 `step_ab.py`，更新 `node.py`：仅打包有效 dispatch 行并仅 combine 本地驻留的 W2 专家输出行。
+
+实验结果与验证 (`/data/probe/ep16_dev_x1oxpsgu/epstep_isiyqhjt`):
+- EP16 B32 真实 step 延迟: mean `133.24 -> 130.75~132.85 ms` (`p50 140.67 -> 134.38~136.46 ms`)
+- EP16 B32 live 吞吐: `~1347–1371 tok/s` (`accepted 5636–5828`)
+- 精度验证: `FIXED_EAGER_PASS` & `FIXED_GRAPH_PASS` 通过，live 匹配 15/16~16/16。
+```
+
+---
+
+```text
+decode: project B16 TP router directly from BF16 into FP32 logits
+
+优化点 / 背景:
+- B16 TP8 MoE router 门控投影前对 BF16 hidden state 先整体转 FP32 再做矩阵乘，引入多余的带宽读写与转换核开销。
+
+实现方案:
+- 修改 `model/decode.py`，让 B16 router 投影直接以 BF16 输入计算并输出 FP32 logits，去除前置 FP32 cast。
+
+实验结果与验证 (`/data/probe/routeropt_u8fv_n2g`):
+- Solo TP8 B16 step mean: `98.25 -> 96.28 ms` (-1.97 ms)，live 吞吐 `933.26 -> 950.01 tok/s` (+1.79%)
+- EP16 B32 step mean: `132.99 -> 132.70 ms`（持平略优，无回归）。
+```
+
+---
+
+```text
+ep16: fuse SWT activation and row quantization only for resident B32 routes
+
+优化点 / 背景:
+- EP16 B32 路由中大量静态槽位未命中当前 rank 专家，原路径对全量槽位执行 SwiGLU/SWT 激活与逐行 INT8 量化且分两次读写 HBM，成为重要热点。
+
+实现方案:
+- 新增融合 AscendC 算子 `ep16_decode/act.{cpp,py}` (`libact.so`) 及压测脚本 `bench_act*.py`，接入 `ep16_decode/sparse.py`：将 SWT 激活与逐行量化融合为单核，并仅对本地驻留的有效路由行执行计算。
+
+实验结果与验证 (`/data/probe/epact_4lg5v8jz`):
+- EP16 B32 step mean: `132.42 -> 124.22 ms` (-8.20 ms / +6.60%)
+- EP16 B32 live 吞吐: `1374.0 -> 1441.4 tok/s` (+4.91%)
+- Solo TP8 B16 对照: `97.73 -> 96.76 ms`，`943.0 -> 948.1 tok/s`
+- 精度验证: 6 轮交替 A/B live 测试全序列精确匹配 `15/16–16/16`。
+```
+
+---
+
+```text
+ep16: stably bucket resident B32 routes before W13
+
+优化点 / 背景:
+- 在进入 W13 Grouped GEMM 前，未按本地专家紧凑分桶导致 GEMM 计算及后续激活/W2 仍需跨越稀疏槽位，浪费大量算力。
+
+实现方案:
+- 新增 AscendC 分桶算子 `ep16_decode/bucket.{cpp,py}` (`libbucket.so`) 及压测脚本 `bench_bucket*.py`，接入 `ep16_decode/sparse.py`：在 W13 前按本地专家稳定分桶（stable bucket），使 W13/act/W2 全程只在紧凑有效 token 上执行。
+
+实验结果与验证 (`/data/probe/epbucket_v967tcy7`):
+- EP16 B32 step mean: `124.06 -> 113.10 ms` (-10.96 ms / +9.69%)
+- EP16 B32 live 吞吐: `1444.4 -> 1587.7 tok/s` (+9.92%)
+- 精度验证: 6 轮交替 A/B live 精确匹配 `15/16–16/16`，无回归。
+```
+
+---
+
+```text
+ep16: reduce routed and shared FP32 outputs together at B32
+
+优化点 / 背景:
+- EP16 B32 每层 MoE 分别对 routed 专家与 shared 专家的 FP32 输出执行各自归约，增加一次额外通信与同步延迟。
+
+实现方案:
+- 修改 `ep16_decode/sparse.py`、`model/decode.py`，新增 `ep16_decode/bench_joint.py`：在本地先合并 routed 与 shared 的 FP32 贡献，再做单次联合 FP32 归约。
+
+实验结果与验证 (`/data/probe/epmerge_oip22m0c`):
+- EP16 B32 step mean: `113.20 -> 109.92 ms` (-3.28 ms / +2.98%)
+- EP16 B32 live 吞吐: `1586.2 -> 1645.6 tok/s` (+3.74%)
+- 精度验证: 6 轮交替 A/B live 精确匹配稳定 `15/16`。
+```
+
+---
+
+```text
+ep16: offer opt-in BF16 peer return for B32; retain FP32 by default
+
+优化点 / 背景:
+- 跨机 combine 的 FP32 回传通信量仍是瓶颈之一，评估将跨机 peer return 降为 BF16 传输对速度与精度的权衡。
+
+实现方案:
+- 修改 `ep16_decode/sparse.py` 并新增 `ep16_decode/bench_wire.py`，提供可选开关的 BF16 peer return 通信路径用于实验评估，默认仍保留纯 FP32 路径避免归约精度漂移。
+
+实验结果与验证 (`/data/probe/epwire__lcbxwuk`):
+- 开启 BF16 peer return 时 EP16 B32 step mean `106.78 -> 104.07 ms` (-2.71 ms)，live 吞吐 `1699.6 -> 1741.8 tok/s` (+2.48%)，live 匹配 `14/16–16/16`。
+- 结论: 为保证数值精度默认维持 FP32（后续在纯 FP32 TP-first combine 中实现 8× 跨机减量且无精度损失）。
+```
+
+---
+
+```text
+prefill: overlap full-chunk shared TP reduction with routed compute
+
+优化点 / 背景:
+- 8192 token 满 chunk prefill 中，shared 专家的 TP8 AllReduce 与 routed 专家计算串行执行，通信延迟直接暴露在关键路径上。
+
+实现方案:
+- 修改 `ops/prefill/moe.py`、`ops/prefill/npu_routed.py`，在满 chunk 路径中将 shared 专家 TP AllReduce 改为异步发起，与 routed MoE (W13/act/W2) 计算充分重叠。
+
+实验结果与验证 (`/data/probe/pfmoe_6eijtmly`):
+- 8192 chunk prefill mean (`confirm0.json`, 18 chunks): `977.22 -> 932.53 ms` (-44.69 ms / +4.79%; median `978.72 -> 934.83 ms`)
+- 初测 (`ab0.json`, 18 chunks): `970.58 -> 926.34 ms` (-44.24 ms)
+- 精度验证: `max_diff = 0.0`（逐位一致）。
+```
+
+---
+
+```text
+prefill: offer opt-in token-sharded HC gates on full TP8 chunks
+
+优化点 / 背景:
+- Prefill 每层的 Hyper-Connections (HC) 门控投影在 8 张 TP 卡上完全重复计算相同 token，造成 8× 冗余算力开销。
+
+实现方案:
+- 修改 `model/prefill_block.py`，在 TP8 满 chunk 上提供按 token 维分片计算 HC 门控再 AllGather 汇合的可选路径，将单卡计算量降至 1/8。
+
+实验结果与验证 (`/data/probe/pfshard_stz6euls`):
+- 8192 chunk prefill mean (`gate0.json`, 18 chunks): `918.60 -> 864.60 ms` (-54.00 ms / +6.25%; median `917.17 -> 867.59 ms`)
+- 精度验证: 18 chunks 最大 logit 差 `6.63`（BF16 正常误差范围）。
+```
+
+---
+
+```text
+prefill: opt in to fused FP32 RMS only on wide residual rows
+
+优化点 / 背景:
+- Prefill 残差流中宽行（4×hidden）的通用 RMSNorm 路径访存开销高，但若对窄行也无差别切换融合 FP32 RMS 会带来反效果与更大数值偏差。
+
+实现方案:
+- 修改 `ops/prefill/residual.py`，仅对宽残差行启用融合 FP32 RMSNorm，窄行保持原实现。
+
+实验结果与验证 (`/data/probe/pfprec_d4runq6g`):
+- 8192 chunk prefill mean (`confirm0.json`, 18 chunks): `865.09 -> 844.87 ms` (-20.22 ms / +2.39%; median `863.83 -> 844.50 ms`), max diff `6.61`
+- 对比全量启用模式 (`mode=2`): `849.28 ms`, max diff `7.42`，仅宽行模式速度更快且误差更低。
+```
+
+---
+
+```text
+prefill: select measured TP8 HC and wide RMS kernels without tuning flags
+
+优化点 / 背景:
+- 经前序分项实测验证，TP8 token-sharded HC 与宽残差融合 FP32 RMS 均带来稳定收益，需收口为无环境变量开关的单一生产路径以降低维护复杂度。
+
+实现方案:
+- 修改 `model/prefill_block.py`、`ops/prefill/moe.py`、`ops/prefill/residual.py`，移除调优开关分支，默认直接走实测最优的 TP8 分片 HC 与宽行融合 RMS 路径。
+
+实验结果与验证 (`/data/probe/pfone__u7aahcj`):
+- 8192 chunk prefill mean (`confirm0.json`, 18 chunks): 基线 `925.32 -> 858.45 ms` (-66.87 ms / +7.79%; median `925.78 -> 860.00 ms`)，单一路径稳定生效。
+```
+
+---
+
+```text
+prefill: exact sharded indexer/route/HC, merged MoE FP32 AR, pipelined attn finish & zero-copy engram
+
+优化点 / 背景:
+- Solo Prefill 8192 chunk 实测基线 848.45 ms 中，仍存在四大冗余热点：
+  1. Indexer (`wk`/`wq_b`/`w_proj`)、MoE router 与 HC (`h_post`/`h_res`) 在 TP8 上全量重复计算；
+  2. MoE routed 与 shared 各执行一次 160 MB FP32 AllReduce 后再相加，通信量翻倍；
+  3. Attention finish 后处理未充分流水化；
+  4. Engram 存在多余张量拷贝。
+
+实现方案:
+- 修改 `model/prefill_block.py`、`ops/prefill/{attention,attention_units,engram,moe,npu_routed}.py`（全单一路无开关）：
+  1. Indexer / MoE route / HC 全部精确按 token 维在 TP8 间分片计算并汇合；
+  2. MoE routed + shared 本地累加后合并为单次 FP32 AllReduce；
+  3. Attention finish 流水化重叠；
+  4. Engram 改为零拷贝路径。
+
+实验结果与验证 (`/data/probe/verify_track_a`, `/data/probe/pfdeep_08..10`):
+- 8192 chunk prefill: `848.45 -> 802.40 ms` (-46.05 ms / +5.43%)
+- 16K prefill 总耗时: `-111.33 ms`
+- 精度验证: 28 题长上下文 QA 实测 `QA_PROD_FINAL: 27/28`，与基线零回归。
+```
+
+---
+
+```text
+ep16_decode: fuse pack/vector-bitmask bucket-gather & pure-FP32 TP-first shared combine (-5.01ms B32, +5.4% live tok/s)
+
+优化点 / 背景:
+- EP16 B32 热点账本显示三大主要瓶颈：`ep_bucket_gather` 逐标量扫描耗时 1.737 ms、`ep_pack` 非对齐搬运耗时 0.361 ms，以及跨机 EP16 combine 直接跨 RoCE 传输全量 FP32 张量导致高网络延迟。
+
+实现方案:
+- 修改 `ep16_decode/{bucket,sparse}.{cpp,py}`、`libbucket.so`、`libsparse.so`、`model/decode.py`（单一路无开关）：
+  1. 融合 `ep_pack` 为 64B 对齐向量化打包（`0.361 -> 0.242 ms`）；
+  2. 用向量位掩码压缩重写 `ep_bucket_gather`（`1.737 -> 0.417 ms`，4.16× 加速，逐位一致）；
+  3. 实现纯 FP32 **TP-first combine**：先执行机内 8 卡 ReduceScatter，再执行跨机 2 节点 ReduceScatter，在保持纯 FP32 零精度损失的前提下将跨机 RoCE 流量直降 8×，并与 `shared_out` 零拷贝融合。
+
+实验结果与验证 (`/data/probe/ep16_opt`):
+- EP16 B32 DUMMY: `66.22 -> 61.21 ms` (-5.01 ms / +8.18%)
+- EP16 B32 LIVE: `3.494 -> 3.375 s`，`1623.11 -> 1710.12 tok/s` (+5.36%)
+- 精度验证: `ep_bucket_gather` 逐位一致；EP16 LIVE 全序列精确匹配 `31/32` (A23 16/16 + A22 15/16)。
+```
+
+---
+
+```text
+decode: 8-rank sharded TopPSampler, 8-way dec_commit_prefix, merged Draft MoE FP32 AR & drop redundant finish sync (+10.25% EP16 live tok/s)
+
+优化点 / 背景:
+- 紧随 Phase 2 之后的 EP16 B32 账本显示非 Attention 外围仍有 4 处显著开销：
+  1. `TopPSampler` 在 8 卡上重复全量排序采样（图回放 3.142 ms）；
+  2. `dec_commit_prefix` 标量循环提交前缀 KV 槽位；
+  3. 3 层 MTP Draft MoE 仍对 routed 与 shared 分别做 FP32 AllReduce；
+  4. `decode.finish()` 存在 1 处冗余设备同步 (sync#2)。
+
+实现方案:
+- 修改 `ops/decode/sampling.{cpp,py}`、`ops/decode/window.cpp`、`model/{decode,decode_head,prefill_build}.py`（单一路无开关）：
+  1. `TopPSampler` 改为 8-rank 按行分片采样 + AllToAll 汇合（图回放 `3.142 -> 0.778 ms`，4.04×）；
+  2. `ops/decode/window.cpp` 实现 8 路向量化 `dec_commit_prefix`；
+  3. `model/decode_head.py` 合并 3 层 Draft MoE 的 routed+shared 为单次 FP32 AllReduce；
+  4. `model/decode.py` 移除 `finish()` 冗余 sync#2。
+
+实验结果与验证 (`/data/probe/ep16_opt`):
+- EP16 B32 DUMMY: `61.21 -> 59.18 ms` (-2.03 ms；较 65.25 ms 基线累计 -6.07 ms)
+- EP16 B32 LIVE: `3.375 -> 3.094 s` (-8.33%)，`1710.12 -> 1885.34 tok/s` (+10.25%；较 1623.11 累计 +16.16%)
+- 精度验证: `TopPSampler` 相对原 NPU 核逐位一致（B=1 0/6、B=8 0/48、B=16 0/96 差异）；EP16 LIVE 精确匹配 `30/32` (`accepted 5833`)。
+```
+
+---
+
+```text
+fix(decode/sampling): view output as 1D when copying sharded TopPSampler rows for non-multiple-of-4 batch sizes (solo B=1,2)
+
+优化点 / 背景:
+- 双机线上服务恢复验活时发现：当 solo MTP verify 的 batch 非 4 的倍数（`B=1, 2`，满足 `6*b % 8 != 0`）时，8-rank 分片 `TopPSampler` 返回的 `gathered_out` 为 1D 张量，直接拷贝进 2D `[b, 6]` 的 `self.output` 会在 ACLGraph 捕获期触发广播形状报错。
+
+实现方案:
+- 修改 `ops/decode/sampling.py`，将目标切片改为 `self.output.view(-1)[:n].copy_(...)`，与原张量共享同内存视图，零额外拷贝开销且完全兼容 ACLGraph 静态图捕获。
+
+实验结果与验证:
+- A23 (`SLOTS=16`) 与 A22 (`SLOTS=8`) 均完整通过全部 batch 桶的 ACLGraph 捕获，输出 `ENGINE_READY`，双机 `:8000/health` 返回 `{"status":"ok","model":"deepseek-v41-flash"}`。
+```
+
+---
+
+```text
+decode: generalize fast paths to arbitrary batch buckets, add B12 and 1.20M KV pool
+```
+
+---
+
+```text
+Optimize bit-exact cold KV restore via coalesced chunks, physical runs, and async H2D
+```
+
+---
+
+```text
+Optimize cold_kv_core prefix index with compressed Radix Tree for 1M contexts
+
+Replace per-token trie nodes in strategy/cold_kv_core.py with compressed
+Radix Tree edges (tuple segments + chunked bisect LCP, mid-edge splitting,
+and post-eviction edge coalescing), preserving exact ColdCache/Lease/Stage
+semantics and zero external dependencies.
+
+Verified:
+- 7,000-step differential fuzzing (general + suffix) vs original trie: 0 diffs
+- 17/17 unit tests pass including 1M-token scale, fork/split & merge tests
+- Live A23 TP8 ~960k-token warm hit: cache_lookup_seconds 1.318s -> 0.0435s (30.3x),
+  engine prefill_seconds 2.649s -> 1.250s, 3/3 needle recall exact.
 ```

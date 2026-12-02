@@ -57,8 +57,10 @@ class PageTable:
     def release(self, slot):
         self._check_slot(slot)
         self.table[slot].fill_(-1)
-        self._free.extend(reversed(self._owned[slot]))
-        self._owned[slot].clear()
+        if self._owned[slot]:
+            self._free.extend(self._owned[slot])
+            self._free.sort(reverse=True)
+            self._owned[slot].clear()
 
     def physical_rows(self, slot, start, end, ratio):
         self._check_slot(slot)
@@ -72,6 +74,37 @@ class PageTable:
             raise RuntimeError("rows accessed before page allocation")
         rows = torch.arange(start, end, device=self.table.device)
         return self.table[slot, rows // rows_per_page] * rows_per_page + rows % rows_per_page
+
+    def physical_runs(self, slot, start, end, ratio):
+        """Coalesced ``(src_off, dst_off, count)`` runs in a ``PagedPool`` for ``[start, end)``."""
+        self._check_slot(slot)
+        if ratio not in (1, 2) or self.page_tokens % ratio:
+            raise ValueError("unsupported ratio")
+        if not 0 <= start <= end <= self.max_seq // ratio:
+            raise ValueError("row interval out of range")
+        if start == end:
+            return []
+        rpp = self.page_tokens // ratio
+        needed = (end + rpp - 1) // rpp
+        if needed > self.n_alloc(slot):
+            raise RuntimeError("rows accessed before page allocation")
+        owned = self._owned[slot]
+        p0 = start // rpp
+        p1 = (end - 1) // rpp
+        runs = []
+        src_off = 0
+        for p in range(p0, p1 + 1):
+            local_start = start - p * rpp if p == p0 else 0
+            local_end = end - p * rpp if p == p1 else rpp
+            count = local_end - local_start
+            dst_off = owned[p] * rpp + local_start
+            if runs and runs[-1][1] + runs[-1][2] == dst_off:
+                prev_src, prev_dst, prev_len = runs[-1]
+                runs[-1] = (prev_src, prev_dst, prev_len + count)
+            else:
+                runs.append((src_off, dst_off, count))
+            src_off += count
+        return runs
 
 
 class PagedPool:
@@ -93,15 +126,28 @@ class PagedPool:
         return self
 
     def read(self, slot, start, end):
-        rows = self.pt.physical_rows(slot, start, end, self.ratio)
-        return self.data.flatten(0, 1).index_select(0, rows)
+        runs = self.pt.physical_runs(slot, start, end, self.ratio)
+        if not runs:
+            return self.data.new_empty((0, self.data.shape[2]))
+        flat = self.data.flatten(0, 1)
+        if len(runs) == 1:
+            _, dst_off, count = runs[0]
+            return flat[dst_off:dst_off + count].clone()
+        out = self.data.new_empty((end - start, self.data.shape[2]))
+        for src_off, dst_off, count in runs:
+            out[src_off:src_off + count].copy_(flat[dst_off:dst_off + count])
+        return out
 
     def write(self, slot, start, value):
         if value.ndim != 2 or value.shape[1] != self.data.shape[2]:
             raise ValueError("invalid row payload shape")
-        rows = self.pt.physical_rows(slot, start, start + value.shape[0], self.ratio)
-        self.data.flatten(0, 1).index_copy_(
-            0, rows, value.to(device=self.data.device, dtype=self.data.dtype))
+        runs = self.pt.physical_runs(slot, start, start + value.shape[0], self.ratio)
+        if not runs:
+            return
+        val = value.to(device=self.data.device, dtype=self.data.dtype)
+        flat = self.data.flatten(0, 1)
+        for src_off, dst_off, count in runs:
+            flat[dst_off:dst_off + count].copy_(val[src_off:src_off + count])
 
     def bind_read(self, out, *, library=None):
         """Fixed-output NPU prefix gather; host reserves pages before replay."""

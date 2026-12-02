@@ -1,7 +1,37 @@
 """Global-only prefix cache; any matched token prefix is replay-restorable."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
+import threading
 import torch
 import torch.distributed as dist
 from strategy.cold_kv import Field
+
+_PACK_THREADS = 4
+_PARALLEL_PACK_MIN_BYTES = 2 * 1024 * 1024
+_PACK_POOL = None
+_PACK_POOL_LOCK = threading.Lock()
+try:
+    _MEMMOVE = ctypes.CDLL(None).memmove
+    _MEMMOVE.argtypes = (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t)
+    _MEMMOVE.restype = ctypes.c_void_p
+except Exception:
+    _MEMMOVE = None
+
+
+def _pack_pool():
+    global _PACK_POOL
+    if _PACK_POOL is None:
+        with _PACK_POOL_LOCK:
+            if _PACK_POOL is None:
+                _PACK_POOL = ThreadPoolExecutor(
+                    max_workers=_PACK_THREADS, thread_name_prefix='cold-pack')
+    return _PACK_POOL
+
+
+def _run_memmove_batch(batch):
+    mm = _MEMMOVE
+    for dst, src, nb in batch:
+        mm(dst, src, nb)
 
 
 def fields_for(pool):
@@ -154,16 +184,91 @@ def unpack_into(pool, slot, bounds, packet):
     return off
 
 
+def _pack_chunk(cache, geom, spans, left, right, host_buf, span_idx):
+    """Pack coalesced token range ``[left, right)`` across overlapping cache spans."""
+    n_spans = len(spans)
+    while span_idx < n_spans and spans[span_idx][2] <= left:
+        span_idx += 1
+    active = []
+    k = span_idx
+    while k < n_spans and spans[k][1] < right:
+        active.append(spans[k])
+        k += 1
+    host_base = host_buf.data_ptr()
+    off = 0
+    ops = []
+    refs = []
+    mm = _MEMMOVE
+    for layer, name, dim, dt, ratio in geom:
+        field_storage = cache.storage[('sources', layer, name)]
+        row_bytes = dim * dt.itemsize
+        for entry, s0, s1 in active:
+            a = left if left > s0 else s0
+            b = right if right < s1 else s1
+            first = a // ratio - s0 // ratio
+            last = b // ratio - s0 // ratio
+            if last <= first:
+                continue
+            src = field_storage[entry]
+            if last > src.shape[0]:
+                raise ValueError('cache/past segment geometry mismatch')
+            nb = (last - first) * row_bytes
+            if mm is not None and src.is_contiguous():
+                ops.append((host_base + off, src.data_ptr() + first * row_bytes, nb))
+                refs.append(src)
+            else:
+                host_buf[off:off + nb].view(dt).view(last - first, dim).copy_(src[first:last])
+            off += nb
+    if ops:
+        if off >= _PARALLEL_PACK_MIN_BYTES and len(ops) >= _PACK_THREADS:
+            target = (off + _PACK_THREADS - 1) // _PACK_THREADS
+            batches = []
+            cur = []
+            cur_bytes = 0
+            for op in ops:
+                if cur and cur_bytes + op[2] > target and len(batches) < _PACK_THREADS - 1:
+                    batches.append(cur)
+                    cur = [op]
+                    cur_bytes = op[2]
+                else:
+                    cur.append(op)
+                    cur_bytes += op[2]
+            if cur:
+                batches.append(cur)
+            futs = [_pack_pool().submit(_run_memmove_batch, b) for b in batches]
+            for f in futs:
+                f.result()
+        else:
+            _run_memmove_batch(ops)
+    return off, span_idx
+
+
 class RestoreWorkspace:
-    def __init__(self, pool, device, tokens=8192):
+    def __init__(self, pool, device, tokens=16384):
         from math import lcm
-        alignment = lcm(*(g[-1] for g in _geometry(pool)))
+        geom = _geometry(pool)
+        alignment = lcm(*(g[-1] for g in geom))
         if tokens <= 0 or tokens % alignment:
             raise ValueError('restore chunk must align to compression ratios')
         self.tokens = tokens
-        size = _span_bytes(pool, 0, tokens)
-        self.host = torch.empty(size, dtype=torch.uint8, pin_memory=str(device).startswith('npu'))
-        self.device = torch.empty(size, dtype=torch.uint8, device=device)
+        self._geom = geom
+        self._size = _span_bytes(pool, 0, tokens)
+        self.device = torch.empty(self._size, dtype=torch.uint8, device=device)
+        self._is_npu = self.device.device.type == 'npu'
+        self._hosts = None
+        self._h2d_done = [torch.npu.Event(), torch.npu.Event()] if self._is_npu else [None, None]
+
+    def _ensure_hosts(self):
+        if self._hosts is None:
+            self._hosts = [
+                torch.empty(self._size, dtype=torch.uint8, pin_memory=self._is_npu)
+                for _ in range(2)
+            ]
+        return self._hosts
+
+    @property
+    def host(self):
+        return self._ensure_hosts()[0]
 
 
 def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
@@ -171,7 +276,7 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
     """Restore through a startup-owned bounded staging area on every rank."""
     if pool.pos[slot] != 0:
         raise ValueError('restore requires an empty destination position')
-    head = torch.zeros(2, dtype=torch.int64)
+    head = torch.zeros(1, dtype=torch.int64)
     root = 0 if group is None else dist.get_global_rank(group, 0)
     # `group` carries host counts over Gloo, `fabric` moves payload on device.
     fabric_root = 0 if fabric is None else dist.get_global_rank(fabric, 0)
@@ -180,42 +285,50 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
         _check(cache, pool, slot)
         cache._validate(lease)
         spans = tuple(cache.spans(lease)) if lease.ids else ()
-        head[0], head[1] = lease.token_count, len(spans)
+        cursor = 0
+        for _, start, end in spans:
+            if start != cursor or end < start:
+                raise ValueError('non-contiguous cache spans')
+            cursor = end
+        if cursor != lease.token_count:
+            raise ValueError('cache spans do not match lease token_count')
+        head[0] = lease.token_count
     if world > 1:
-        dist.broadcast(head, root, group=group)  # gloo: host counts
-    hit, n_spans = int(head[0]), int(head[1])
+        dist.broadcast(head, root, group=group)  # gloo: host hit count
+    hit = int(head[0])
     if hit == 0:
         return 0
-    # Cache chains grow with appended turns, not just prompt length. Send the
-    # exact host-side geometry instead of imposing a fixed segment ceiling.
-    edges = torch.empty((n_spans, 2), dtype=torch.int64)
-    if rank == 0:
-        for j, (_, start, end) in enumerate(spans):
-            edges[j, 0], edges[j, 1] = start, end
-    if world > 1:
-        dist.broadcast(edges, root, group=group)
-    bounds = edges.tolist()
     pool.ensure(slot, hit)
-    for j, (start, end) in enumerate(bounds):
-        for left in range(start, end, workspace.tokens):
-            right = min(left + workspace.tokens, end)
-            size = _span_bytes(pool, left, right)
-            packet = workspace.device[:size]
-            if rank == 0:
-                off = 0
-                entry, base, _ = spans[j]
-                for layer, name, dim, dt, ratio in _geometry(pool):
-                    first, last = left // ratio - base // ratio, right // ratio - base // ratio
-                    source = cache.storage[('sources', layer, name)][entry][first:last]
-                    nbytes = source.numel() * dt.itemsize
-                    workspace.host[off:off+nbytes].view(dt).view_as(source).copy_(source)
-                    off += nbytes
-                if off != size:
-                    raise ValueError('packed payload contradicts pool geometry')
-                packet.copy_(workspace.host[:size], non_blocking=False)
-            if world > 1:
-                dist.broadcast(packet, fabric_root, group=fabric)
-            if unpack_into(pool, slot, [(left, right)], packet) != size:
-                raise ValueError('unpacked payload contradicts pool geometry')
+    geom = workspace._geom
+    is_npu = workspace._is_npu
+    hosts = workspace._ensure_hosts() if rank == 0 else None
+    h2d_done = workspace._h2d_done
+    pending = [False, False]
+    span_idx = 0
+    for chunk_idx, left in enumerate(range(0, hit, workspace.tokens)):
+        right = min(left + workspace.tokens, hit)
+        size = _span_bytes(pool, left, right)
+        packet = workspace.device[:size]
+        if rank == 0:
+            buf = chunk_idx & 1
+            if pending[buf]:
+                h2d_done[buf].synchronize()
+                pending[buf] = False
+            packed, span_idx = _pack_chunk(
+                cache, geom, spans, left, right, hosts[buf], span_idx)
+            if packed != size:
+                raise ValueError('packed payload contradicts pool geometry')
+            packet.copy_(hosts[buf][:size], non_blocking=is_npu)
+            if is_npu:
+                h2d_done[buf].record()
+                pending[buf] = True
+        if world > 1:
+            dist.broadcast(packet, fabric_root, group=fabric)
+        if unpack_into(pool, slot, [(left, right)], packet) != size:
+            raise ValueError('unpacked payload contradicts pool geometry')
+    if rank == 0 and is_npu:
+        for buf in (0, 1):
+            if pending[buf]:
+                h2d_done[buf].synchronize()
     pool.mark_cold(slot, hit)
     return hit

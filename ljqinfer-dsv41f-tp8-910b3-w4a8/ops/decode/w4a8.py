@@ -52,7 +52,7 @@ class W4A8GroupedMatmul:
                  (token_scale, (m,), torch.float32))
         if projected is not out:
             specs += ((projected, (m,n), torch.float16),)
-        padded = e == 384 and m in (288,576) and (k,n) == (320,5120)
+        padded = e == 384 and m > 0 and (k,n) == (320,5120)
         if not padded and (e not in (128,384) or (k,n) not in ((5120,576),(288,5120)) or m <= 0):
             raise ValueError('unsupported decode expert geometry')
         for tensor, shape, dtype in specs:
@@ -76,8 +76,8 @@ class W4A8GroupedMatmul:
         self._prepare.argtypes = [P]*5 + [C.c_int]*3
         self._prepare.restype = C.c_int
         self._prepare = queued(self._prepare, self._prepare.argtypes, check_status=True)
-        # TP8 B16 main W13: no K padding; DynamicQuant rewrites the GMM input every replay.
-        direct = padded or (m, k, e) == (576, 5120, 384)
+        # TP8 main W13 (batch >= 8): no K padding; DynamicQuant rewrites the GMM input every replay.
+        direct = padded or (k == 5120 and e == 384 and m >= 288)
         self._prepare_args = tuple(P(t.data_ptr()) for t in
                                    (raw_quantized, quantized, ends, counts)) + (0 if direct else m,k,e)
         self.handles, self.executors, self.steps = [], [], []

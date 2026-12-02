@@ -1,0 +1,31 @@
+"""B32/Q6 hardware acceptance of one routed layer, not an engine benchmark."""
+import os,time,statistics
+import torch,torch_npu,torch.distributed as dist
+from .bank import load_layer
+from .expert import Experts
+from .routed import Mesh
+from ops.prefill.native import ops
+
+def run():
+    torch.npu.set_device(int(os.environ['LOCAL_RANK']));dev=torch.device('npu',int(os.environ['LOCAL_RANK']));dist.init_process_group('hccl');m=Mesh();t=96
+    bank=load_layer(os.environ['MODEL_ROOT'],0,m.rank);e=Experts(bank,dev);del bank
+    def inputs(lane):
+        gen=torch.Generator().manual_seed(31+lane);x=torch.randn(t,5120,generator=gen).bfloat16();prob=torch.rand(t,6,generator=gen).softmax(-1);ids=torch.rand(t,384,generator=gen).topk(6).indices;return x.to(dev),ids.to(dev),prob.to(dev)
+    x,ids,prob=inputs(m.lane);y=m.routed(x,ids,prob,e);torch.npu.synchronize()
+    # Independent owner loop: for each lane and owned expert, pack in Python,
+    # then combine global partials across all 16 ranks, not via Mesh.routed.
+    for lane in range(2):
+        h,k,w=inputs(lane); pairs=[];ks=k.cpu();ws=w.cpu()
+        for local in range(24):
+            rows,pos=(ks==m.rank*24+local).nonzero(as_tuple=True);pairs.extend((int(r),local,float(ws[r,c])) for r,c in zip(rows,pos))
+        part=torch.zeros((t,5120),dtype=torch.float32,device=dev)
+        if pairs:
+            rows,ei,wt=zip(*pairs);rows=torch.tensor(rows,device=dev);z=e(h[rows],torch.tensor(ei,device=dev),torch.tensor(wt,device=dev));part.index_add_(0,rows,z.float())
+        dist.all_reduce(part);torch.npu.synchronize()
+        if lane==m.lane:torch.testing.assert_close(y.cpu(),part.cpu(),atol=2e-5,rtol=1e-5)
+    samples=[]
+    for i in range(12):
+        dist.barrier();torch.npu.synchronize();start=time.perf_counter();y=m.routed(x,ids,prob,e);torch.npu.synchronize();ms=torch.tensor([(time.perf_counter()-start)*1000],device=dev);dist.all_reduce(ms,op=dist.ReduceOp.MAX);samples.append(float(ms.cpu()))
+    if m.rank==0:print('EP16_REAL_LAYER_PASS B32 Q6 top6 median_maxrank_ms',statistics.median(samples[3:]),'range',min(samples[3:]),max(samples[3:]),flush=True)
+    dist.destroy_process_group()
+if __name__=='__main__':run()

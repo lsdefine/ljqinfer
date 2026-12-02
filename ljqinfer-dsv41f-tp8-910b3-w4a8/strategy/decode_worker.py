@@ -20,14 +20,20 @@ from model.thinking import ThinkingBudget, validate_budget
 CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f_tp8/wcache_1017_nz_v3'
 MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
 RANKS_PER_NODE = 8          # one TP8 engine instance per host
-# Slot capacity of this deployment: 4, 8 or 16. Decode graphs, the KV pool
-# and the continuous-batching width all follow it; the compiled kernels cap
-# it at ops/limits.KERNEL_MAX_BATCH. B16 leaves under 1 GiB free per card.
-POOL_TOKENS, SLOTS, MAX_SEQ = 3 << 19, 8, 1 << 20
+# Slot capacity & decode graph buckets (user-configurable up to KERNEL_MAX_BATCH).
+# Decode fast paths (attention, W13/W2 direct/padded, BF16 router, indexer)
+# activate automatically by batch-size threshold for any configured bucket.
+POOL_TOKENS, SLOTS, MAX_SEQ = 615 * 2048, 16, 1 << 20  # 1,259,520 (~1.20M) hot KV tokens
 CHUNK, REPLAY, MAX_BATCH = 8192, 128, SLOTS
-if SLOTS not in (4, 8, 16) or SLOTS > KERNEL_MAX_BATCH:
-    raise ValueError(f'SLOTS={SLOTS} must be 4, 8 or 16 and at most {KERNEL_MAX_BATCH}')
-DECODE_BATCHES = tuple(b for b in (1, 2, 4, 8, 16) if b <= SLOTS)
+if not (1 <= SLOTS <= KERNEL_MAX_BATCH):
+    raise ValueError(f'SLOTS={SLOTS} must be in 1..{KERNEL_MAX_BATCH}')
+DECODE_BATCHES = tuple(b for b in (1, 2, 4, 8, 12, 16) if b <= SLOTS)
+if (1 not in DECODE_BATCHES or len(set(DECODE_BATCHES)) != len(DECODE_BATCHES)
+        or tuple(sorted(DECODE_BATCHES)) != DECODE_BATCHES
+        or DECODE_BATCHES[-1] > SLOTS):
+    raise ValueError(f'DECODE_BATCHES={DECODE_BATCHES} must be strictly ascending, contain 1, and stay <= SLOTS={SLOTS}')
+if DECODE_BATCHES[-1] != SLOTS:
+    DECODE_BATCHES = DECODE_BATCHES + (SLOTS,)
 COLD_NAMESPACE = 'dsv41f-1017-w4a8-tp8'
 COLD_CACHE_BYTES = 50 << 30
 

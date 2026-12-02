@@ -46,6 +46,57 @@ def select(q, weight, keys, positions, valid, *, ratio, total_heads,
     bank = torch.nn.functional.pad(keys, (0, 0, 0, pages * 1024 - len(keys)))
     bank = bank.view(pages, 1024, 1, dim)
     table = torch.arange(pages, device=q.device, dtype=torch.int32)[None]
+    world = getattr(parallel, 'world', 1)
+    n_half = rows // ratio
+    max_len = (start + (ratio - 1) + ratio * (n_half - 1) + 1) // ratio if n_half else 0
+    if (world == 8 and ratio == 2 and rows >= 1024 and rows % (ratio * world) == 0
+            and max_len <= len(keys) and q.device.type == 'npu'):
+        blk = n_half // world
+        cache = getattr(parallel, '_index_perm_cache', None)
+        if cache is None:
+            cache = {}
+            parallel._index_perm_cache = cache
+        key = (rows, ratio, world, q.device)
+        cached = cache.get(key)
+        if cached is None:
+            r_id = parallel.rank
+            my_idx = torch.cat([
+                torch.arange(r_id * blk, (r_id + 1) * blk, device=q.device, dtype=torch.long) * ratio,
+                torch.arange((world - 1 - r_id) * blk, (world - r_id) * blk,
+                             device=q.device, dtype=torch.long) * ratio + 1,
+            ])
+            all_idx = []
+            for r_i in range(world):
+                all_idx.append(torch.arange(r_i * blk, (r_i + 1) * blk, device=q.device, dtype=torch.long) * ratio)
+                all_idx.append(torch.arange((world - 1 - r_i) * blk, (world - r_i) * blk,
+                                            device=q.device, dtype=torch.long) * ratio + 1)
+            perm = torch.cat(all_idx)
+            sq_t = torch.tensor([blk], device=q.device, dtype=torch.int32)
+            cached = (my_idx, perm, sq_t)
+            cache[key] = cached
+        my_idx, perm, sq_t = cached
+        q_loc = query.index_select(0, my_idx).contiguous()
+        w_loc = weights.index_select(0, my_idx).contiguous()
+        lim_loc = limits.index_select(0, my_idx).to(torch.int32)
+        local_ids = torch.full((2 * blk, topk), -1, device=q.device, dtype=torch.int32)
+        r_id = parallel.rank
+        for bi, (off, p) in enumerate(((0, r_id), (1, world - 1 - r_id))):
+            be = (p + 1) * blk
+            length = (start + off + ratio * (be - 1) + 1) // ratio
+            if length <= 0:
+                continue
+            sk = torch.tensor([length], device=q.device, dtype=torch.int32)
+            q_blk = q_loc[bi * blk:(bi + 1) * blk]
+            w_blk = w_loc[bi * blk:(bi + 1) * blk]
+            ids = native.paged_index(q_blk[None], bank, w_blk[None], sq_t, sk, table, topk).view(blk, topk)
+            lim_blk = lim_loc[bi * blk:(bi + 1) * blk, None]
+            local_ids[bi * blk:(bi + 1) * blk] = torch.where((ids >= 0) & (ids < lim_blk), ids, -1)
+        gathered_f32 = torch.empty((world, 2 * blk, topk), device=q.device, dtype=torch.float32)
+        parallel.logits(local_ids.view(torch.float32), out=gathered_f32)
+        gathered = gathered_f32.view(torch.int32).reshape(rows, topk).long()
+        out = torch.empty_like(gathered)
+        out.index_copy_(0, perm, gathered)
+        return out
     out = torch.full((rows, topk), -1, device=q.device, dtype=torch.int64)
     for offset in range(ratio):
         part = query[offset::ratio].contiguous()

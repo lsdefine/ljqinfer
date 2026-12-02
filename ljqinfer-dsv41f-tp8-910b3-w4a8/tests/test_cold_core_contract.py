@@ -97,13 +97,93 @@ class CoreContract(unittest.TestCase):
     def test_core_is_frozen_and_standard_library_only(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         source = root/'strategy/cold_kv_core.py'
-        expected = '4ea13d4028d84c7d85a4ff06b80f0af57d0577e94e83e88387ad0c05be51b730'
+        expected = 'b4dbd5850b94b4c1d067947c20d45b281bfbcb826ab3e805f0e5182eafe5cf87'
         self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), expected)
         tree = ast.parse(source.read_text())
         imports = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
         self.assertEqual(set(imports), {'dataclasses', 'threading'})
         self.assertFalse(any(isinstance(n, ast.Import) for n in ast.walk(tree)))
 
+
+    def test_radix_mid_edge_fork_and_split(self):
+        c, _ = self.make(100)
+        base = list(range(1, 21))
+        self.put(c, base)
+        self.assertEqual(len(c.nodes), 2)
+        b1 = base[:7] + [101, 102, 103]
+        b2 = base[:13] + [201, 202]
+        self.put(c, b1)
+        self.put(c, b2)
+        self.check(c, base)
+        self.check(c, b1)
+        self.check(c, b2)
+        with c.lookup(base[:5] + [999], namespace='test') as hit:
+            self.assertEqual(hit.matched_tokens, 5)
+            self.assertEqual(hit.token_count, 5)
+        with c.lookup(base[:10] + [999], namespace='test') as hit:
+            self.assertEqual(hit.matched_tokens, 10)
+            self.assertEqual(hit.token_count, 10)
+        with c.lookup(base[:7], namespace='test') as pref:
+            self.assertEqual(pref.matched_tokens, 7)
+            self.assertEqual(pref.token_count, 7)
+            with c.lookup_suffix(pref, [101, 102, 103], namespace='test') as suf:
+                self.assertEqual(suf.token_count, 10)
+                self.assertEqual(suf.matched_tokens, 10)
+
+    def test_radix_evict_coalesces_edges(self):
+        c, _ = self.make(20)
+        base = list(range(1, 11))
+        fork = base[:5] + [91, 92, 93, 94, 95]
+        self.put(c, base)
+        self.assertEqual(len(c.nodes), 2)
+        self.put(c, fork)
+        self.assertEqual(len(c.nodes), 4)
+        # Touch base so fork becomes LRU, then insert 10 tokens to evict fork only.
+        with c.lookup(base, namespace='test'):
+            pass
+        other = list(range(200, 210))
+        self.put(c, other)
+        self.check(c, base)
+        self.check(c, other)
+        # Split node on base path must coalesce back into a single edge.
+        self.assertEqual(len(c.nodes), 3)
+
+    def test_radix_1m_scale_and_node_count(self):
+        class _ZArr:
+            def __init__(self, n):
+                self.shape = (n,)
+                self.ndim = 1
+                self.dtype = 'i4'
+            def clone(self):
+                return self
+        class _ZBack:
+            def empty(self, v, pm):
+                return _ZArr(v.shape[0])
+            def copy(self, d, s, w):
+                pass
+            def nbytes(self, t):
+                return t.shape[0]
+        n = 1_048_576
+        c = ColdCache([Field(('k', 0), (None,), 'i4')], 10_000_000, backend=_ZBack(), namespace='m')
+        seq = list(range(n))
+        with c.lookup([], namespace='m') as root_l:
+            with c.prepare(root_l, seq) as s:
+                s.write(('k', 0), _ZArr(n))
+                s.commit()
+        self.assertEqual(len(c.nodes), 2)
+        with c.lookup(seq, namespace='m') as hit:
+            self.assertEqual(hit.token_count, n)
+            self.assertEqual(hit.matched_tokens, n)
+        with c.lookup(seq + [n, n + 1], namespace='m') as hit:
+            self.assertEqual(hit.token_count, n)
+            self.assertEqual(hit.matched_tokens, n)
+        mid = seq[:500_000] + [999_999_999]
+        with c.lookup(mid, namespace='m') as hit:
+            self.assertEqual(hit.token_count, 500_000)
+            self.assertEqual(hit.matched_tokens, 500_000)
+        with c.lookup([999_999_999], namespace='m') as hit:
+            self.assertEqual(hit.token_count, 0)
+            self.assertEqual(hit.matched_tokens, 0)
 
 if __name__ == '__main__':
     unittest.main()

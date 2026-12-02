@@ -18,7 +18,7 @@ class PackedRouted:
         if config['swiglu_limit'] != 10 or self.topk != 6:
             raise ValueError('released routed kernels require top6, limit10')
 
-    def __call__(self, x, ids, probabilities):
+    def __call__(self, x, ids, probabilities, *, before_sum=None, reduce=True):
         p, w = self.p, self.w
         pairs, dim = ids.numel(), x.shape[-1]
         experts = w[p+'.w13.weight'].shape[0]
@@ -33,5 +33,10 @@ class PackedRouted:
             padded_dim=w[p+'.w2.weight'].shape[1])
         result = grouped_linear_combine(quantized, w[p+'.w2.weight'], self.scales['w2'],
                                         w[p+'.w2.hp_bias'], token_scale, counts, order)
+        if not reduce:
+            return result
+        # Serialize the two HCCL collectives on this communicator.
+        if before_sum is not None:
+            torch.npu.current_stream(x.device).wait_event(before_sum)
         self.parallel.sum(result)
         return result

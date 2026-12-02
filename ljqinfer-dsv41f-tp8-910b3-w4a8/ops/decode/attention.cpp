@@ -267,8 +267,8 @@ static inline void launch_attention(void* stream, void* q, void* ring, void* pen
 
 template<int R, typename... Args>
 static inline void dispatch_attention(int batch, int heads, Args... args) {
-    if(batch==16 && heads==8) launch_attention<R,4>(args...);
-    else if(batch==8 && heads==8) launch_attention<R,2,true>(args...);
+    if(heads==8 && batch>=12) launch_attention<R,4>(args...);
+    else if(heads==8 && batch>=6) launch_attention<R,2,true>(args...);
     else launch_attention<R,HEADGROUP>(args...);
 }
 

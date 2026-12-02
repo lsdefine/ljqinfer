@@ -26,6 +26,7 @@ class PrefillParallel:
             'HcclCommInitRootInfo': [u, p, u, C.POINTER(p)],
             'HcclAllReduce': [p, p, C.c_uint64, i, i, p, p],
             'HcclAllGather': [p, p, C.c_uint64, i, p, p],
+            'HcclAlltoAll': [p, C.c_uint64, i, p, C.c_uint64, i, p, p],
             'HcclReduceScatter': [p, p, C.c_uint64, i, i, p, p],
             'HcclSetConfig': [i, i], 'HcclGetConfig': [i, C.POINTER(i)],
             'HcclCommDestroy': [p],
@@ -36,7 +37,7 @@ class PrefillParallel:
         # Keep library symbols raw: native kernels borrow their function pointers.
         self._collectives = {name: queued(getattr(self.lib, name), signatures[name],
                                          name, check_status=True)
-            for name in ('HcclAllReduce', 'HcclAllGather', 'HcclReduceScatter')}
+            for name in ('HcclAllReduce', 'HcclAllGather', 'HcclAlltoAll', 'HcclReduceScatter')}
         self._call('HcclSetConfig', 0, 1)
         actual = i()
         self._call('HcclGetConfig', 0, C.byref(actual))
@@ -62,7 +63,7 @@ class PrefillParallel:
     def _buffer(self, tensor):
         if tensor.device != self.device or not tensor.is_contiguous():
             raise ValueError('HCCL requires a contiguous rank-local device buffer')
-        return {torch.float16: 3, torch.float32: 4, torch.bfloat16: 11}[tensor.dtype]
+        return {torch.int32: 2, torch.float16: 3, torch.float32: 4, torch.int64: 5, torch.bfloat16: 11}[tensor.dtype]
 
     def index_scores(self, q, bank, weight, positions, valid, dot, scores, keys, ratio, scale, tile):
         """Borrow this communicator for the ordered native index scoring operator."""
@@ -83,6 +84,16 @@ class PrefillParallel:
             raise ValueError('rank-major gather output shape/dtype mismatch')
         self._call('HcclAllGather', tensor.data_ptr(), out.data_ptr(),
                    tensor.numel(), dtype, self.comm,
+                   torch.npu.current_stream(self.device).npu_stream)
+        return out
+
+    def all_to_all(self, tensor, *, out):
+        dtype = self._buffer(tensor)
+        if self._buffer(out) != dtype or out.numel() != tensor.numel() or tensor.numel() % self.world:
+            raise ValueError('all_to_all shape/dtype mismatch')
+        count = tensor.numel() // self.world
+        self._call('HcclAlltoAll', tensor.data_ptr(), count, dtype,
+                   out.data_ptr(), count, dtype, self.comm,
                    torch.npu.current_stream(self.device).npu_stream)
         return out
 

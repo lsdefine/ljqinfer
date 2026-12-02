@@ -145,7 +145,7 @@ class VendorSelect:
         # A block past the committed rows may sit in a page the slot never
         # got; its table entry is unset, so clamp before reading the bank.
         phys = self.block_table.gather(1, pair).long().clamp_(0, self.total_blocks - 1)
-        if batch == 16:
+        if batch >= 12:
             # Reserved scratch blocks for this batch are consecutive.
             dst = self.flat.narrow(0, self.scratch * block, batch * 2 * block)
             torch.index_select(self.flat.view(-1, block * self.dim), 0, phys.reshape(-1),

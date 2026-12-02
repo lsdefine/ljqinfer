@@ -659,7 +659,7 @@ extern "C" int dec_routed_act(void* stream,const void* hidden,const void* probab
 
 extern "C" int dec_routed_act_padded(void* stream,const void* hidden,const void* probability,
                                void* out,uint32_t batch){
-    if(!stream||(batch!=8 && batch!=16)||!aligned(hidden)||!aligned(probability)||!aligned(out))return -1;
+    if(!stream||!batch||batch>MAX_BATCH||!aligned(hidden)||!aligned(probability)||!aligned(out))return -1;
     uint64_t rows=uint64_t(batch)*Q*6;
     if(overlap(out,rows*320*2,hidden,rows*576*2)||
        overlap(out,rows*320*2,probability,rows*4))return -1;

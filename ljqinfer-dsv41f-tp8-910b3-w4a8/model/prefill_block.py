@@ -34,11 +34,24 @@ class PrefillBlock:
     def norm(self, h, pre, name):
         return r.collapse_norm(h, pre, self.w[self.p+'.'+name+'_norm.weight'], self.c['norm_eps'])
 
+    def _prepare(self, h, pre, name):
+        if len(h) < 256 or (len(h) & 7) != 0 or h.device.type != 'npu':
+            return self.hc[name](h, pre)
+        comm = self.attention.parallel
+        if comm.world != 8:
+            return self.hc[name](h, pre)
+        rows, heads = len(h) // comm.world, h.shape[1]
+        a, b, c = self.mix(h.narrow(0, comm.rank * rows, rows), name)
+        local = torch.cat((a, b, c.flatten(1)), dim=1)
+        full = comm.logits(local, out=local.new_empty((len(h), local.shape[1])))
+        a, b, c = full.split((heads, heads, heads*heads), dim=1)
+        return self.norm(h, pre, name), a.contiguous(), b.contiguous(), c.reshape(len(h), heads, heads).contiguous()
+
     def __call__(self, h, pre, state):
         # The generated PRE gates the NEXT sublayer, not the producer itself.
-        x, apre, post, comb = self.hc['attn'](h, pre)
+        x, apre, post, comb = self._prepare(h, pre, 'attn')
         h = hc_finish(self.attention(x, state), h, post, comb)
-        x, fpre, post, comb = self.hc['ffn'](h, apre)
+        x, fpre, post, comb = self._prepare(h, apre, 'ffn')
         return hc_finish(self.ffn(x), h, post, comb), fpre
 
 

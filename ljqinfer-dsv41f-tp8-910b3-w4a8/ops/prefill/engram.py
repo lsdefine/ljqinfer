@@ -13,14 +13,19 @@ def engram_apply(h, prepared, *, project, weight, rotation,
     live, copies, dim = h.shape
     share = (live+par.world-1)//par.world
     send, kv, bkv, local, gathered = workspace.views(h)
-    send[live:].zero_()
-    send[:live].copy_(project(prepared))
-    par.scatter(send, out=kv)
+    proj = project(prepared)
     lo, hi = min(par.rank*share, live), min((par.rank+1)*share, live)
-    local[hi-lo:].zero_()
-    local[:hi-lo].copy_(h[lo:hi])
-    bkv.copy_(kv)
-    gated = r.engram_gate(local, bkv, weight,
-                         rotation, eps)
+    if live % par.world == 0 and proj.shape == send.shape and proj.dtype == send.dtype and proj.is_contiguous():
+        par.scatter(proj, out=kv)
+        bkv.copy_(kv)
+        gated = r.engram_gate(h[lo:hi], bkv, weight, rotation, eps)
+    else:
+        send[live:].zero_()
+        send[:live].copy_(proj)
+        par.scatter(send, out=kv)
+        local[hi-lo:].zero_()
+        local[:hi-lo].copy_(h[lo:hi])
+        bkv.copy_(kv)
+        gated = r.engram_gate(local, bkv, weight, rotation, eps)
     par.logits(gated, out=gathered)
     return gathered[:live].contiguous()

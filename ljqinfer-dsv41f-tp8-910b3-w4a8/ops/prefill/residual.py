@@ -14,9 +14,16 @@ def rms(x, weight=None, eps=1e-06):
     """RMSNorm accumulated in FP32 with a single rounding on store."""
     # Only owned temporaries are mutated; FP32 inputs may alias .float().
     y = x.float()
+    guarded = (weight is not None and x.ndim == 2
+               and x.shape[0] in (4096, 8192) and x.dtype == torch.bfloat16
+               and x.device.type == 'npu')
+    # Fuse only wide residual rows; narrow projections retain reduction order.
+    if guarded and x.shape[1] == 5120:
+        import torch_npu
+        return torch_npu.npu_rms_norm(y, weight.float(), epsilon=eps)[0].to(x.dtype)
     variance = y.square().mean(-1, keepdim=True)
     variance.add_(eps).rsqrt_()
-    out = y * variance
+    out = y.mul_(variance) if guarded else y * variance
     if weight is not None:
         out.mul_(weight.float())
     return out.to(x.dtype)

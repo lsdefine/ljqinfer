@@ -36,7 +36,8 @@ class NativeDecode:
     """
     def __init__(self, weights, past, *, parallel, metadata, host_tables,
                  capacity, budget_bytes, batches, libraries=None,
-                 routed_bank13=None, prepared_weights=None):
+                 routed_bank13=None, prepared_weights=None, expert_layers=None):
+        self.expert_layers = expert_layers
         import json
         import numpy as np
         import torch
@@ -516,7 +517,6 @@ class NativeDecode:
         # Seed accepted target features before any target scratch is reused.
         with torch.npu.stream(self.stream):
             p.seed_graph.replay()
-        self.stream.synchronize()
         rows = [row for row in rows if row[4]]
         for row in rows:
             self.past.pos[row[0]] = row[1]+row[2]
@@ -691,7 +691,7 @@ class DecodeBatch:
                 slots=self.slot_ids,start=self.start,active=self.active,norm_library=norm,
                 attention_library=attn,gemm_library=gemm,scratch=scratch,compressed=compressed,
                 allocator=a,prepare_weight=o.weight,w8_prepared=o.w8_prepared,
-                prepare_routed_scale=o.routed_scale,
+                prepare_routed_scale=o.routed_scale, ep_layer=None if o.expert_layers is None else o.expert_layers[layer],
                 wo_b_tiling=o.shared['wo_b_tiling_%d' % b],
                 query_latent=self.sources[layer].query_latent if layer in self.sources else None)
             self.layers.append(target)
@@ -838,7 +838,8 @@ class TargetLayer:
                  x, incoming, output, freqs, slots, start, active,
                  norm_library, attention_library, gemm_library, scratch,
                  compressed=None, allocator=None, prepare_weight=None, wo_b_tiling=None,
-                 w8_prepared=None, prepare_routed_scale=None, query_latent=None):
+                 w8_prepared=None, prepare_routed_scale=None, query_latent=None, ep_layer=None):
+        self.ep_layer = ep_layer
         import torch
         from ops.decode.gemm import Matmul, W8Matmul
         from ops.decode.w4a8 import W4A8GroupedMatmul
@@ -955,28 +956,30 @@ class TargetLayer:
                 sorted_probability=alloc((pairs,),fp,name='sorted_probability'),
                 inverse=alloc((pairs,),i64,name='route_inverse'),
                 out=self.moe_reduction[0])
-            router_in = alloc((t,5120),fp,name='router_in')
+            self.bf16_gate = batch >= 8 and ep_layer is None
+            router_in = normed if self.bf16_gate else alloc((t,5120),fp,name='router_in')
             logits = alloc((t,384),fp,name='router_logits')
-            self.route = keep(Matmul(router_in,weight(prefix+'ffn.gate.weight',fp),logits))
+            self.route = keep(Matmul(router_in,weight(prefix+'ffn.gate.weight',router_in.dtype),logits))
             self.bias = weight(prefix+'ffn.gate.bias',fp)
-            rows = alloc((pairs,5120),name='expert_rows')
-            hidden = alloc((pairs,576),torch.float16,name='expert_hidden')
-            activated = alloc((pairs,320 if pairs in (288,576) else 288),name='expert_activated')
-            down = alloc((pairs,5120),torch.float16,name='expert_down')
-            ends = alloc((384,),i64,name='expert_ends')
-            if prepare_routed_scale is None:
-                raise ValueError('target requires owner-shared encoded routed scales')
-            projections = []
-            for name,src,dst,kp in (('w13',rows,hidden,5120),('w2',activated,down,320)):
-                stem = prefix+'ffn.'+name
-                q = alloc((pairs,kp),torch.int8,name='expert_quantized_'+name)
-                counts = alloc((384,),i64,name='expert_counts_'+name)
-                projections.append(keep(W4A8GroupedMatmul(src,weight(stem+'.weight'),
-                    prepare_routed_scale(stem+'.scale'),weight(stem+'.hp_bias'),ends,dst,
-                    quantized=q,counts=counts,
-                    raw_quantized=alloc(tuple(src.shape),torch.int8,name='expert_raw_'+name),
-                    token_scale=alloc((pairs,),fp,name='expert_token_scale_'+name))))
-            self.routed = tuple(projections)
+            if ep_layer is None:
+                rows = alloc((pairs,5120),name='expert_rows')
+                hidden = alloc((pairs,576),torch.float16,name='expert_hidden')
+                activated = alloc((pairs,320 if batch >= 8 else 288),name='expert_activated')
+                down = alloc((pairs,5120),torch.float16,name='expert_down')
+                ends = alloc((384,),i64,name='expert_ends')
+                if prepare_routed_scale is None:
+                    raise ValueError('target requires owner-shared encoded routed scales')
+                projections = []
+                for name,src,dst,kp in (('w13',rows,hidden,5120),('w2',activated,down,320)):
+                    stem = prefix+'ffn.'+name
+                    q = alloc((pairs,kp),torch.int8,name='expert_quantized_'+name)
+                    counts = alloc((384,),i64,name='expert_counts_'+name)
+                    projections.append(keep(W4A8GroupedMatmul(src,weight(stem+'.weight'),
+                        prepare_routed_scale(stem+'.scale'),weight(stem+'.hp_bias'),ends,dst,
+                        quantized=q,counts=counts,
+                        raw_quantized=alloc(tuple(src.shape),torch.int8,name='expert_raw_'+name),
+                        token_scale=alloc((pairs,),fp,name='expert_token_scale_'+name))))
+                self.routed = tuple(projections)
             sg = alloc((t,288),name='shared_gate')
             su = alloc((t,288),name='shared_up')
             sa = alloc((t,288),name='shared_activation')
@@ -1032,7 +1035,7 @@ class TargetLayer:
             finally:
                 main.wait_event(ready)
             value = self.ap[4].storage[2] if attention else self.moe['out']
-            shared = None if attention else self.shared[2].storage[2]
+            shared = None if (attention or self.ep_layer is not None) else self.shared[2].storage[2]
             hc_finish(value, shared, residual['x'], residual['post'],
                       residual['comb'], residual['out'], self.batch)
 
@@ -1061,7 +1064,7 @@ class TargetLayer:
     def experts(self, workspace, side_workspace, side_stream, events):
         import torch
         b, t, ws = self.batch, self.moe, workspace
-        native(self.norm, 'dec_gate_cast', (t['x'],self.route.storage[0]), b)
+        if not self.bf16_gate: native(self.norm, 'dec_gate_cast', (t['x'],self.route.storage[0]), b)
         self.route(ws)
         native(self.norm, 'dec_route', (self.route.storage[2],self.bias,t['ids'],t['probabilities']),
                b,1.0,float(self.config['route_scale']))
@@ -1076,11 +1079,17 @@ class TargetLayer:
             native(self.norm, 'dec_swiglu', (gate.storage[2],up.storage[2],down.storage[0]), b,288,10.0)
             down(side_workspace)
             done.record(side_stream)
+        if self.ep_layer is not None:
+            self.ep_layer(t['x'], t['ids'], t['probabilities'],
+                          local_out=t['out'],
+                          shared_out=self.moe_reduction[1],
+                          shared_done=done)
+            return
         first, second = self.routed
         native(self.norm, 'dec_dispatch', (t['x'],t['ids'],t['probabilities'],first.storage[0],
                t['sorted_probability'],t['inverse'],first.storage[3]), b)
         first(ws)
-        native(self.norm, 'dec_routed_act_padded' if b in (8,16) else 'dec_routed_act', (first.storage[2],t['sorted_probability'],second.storage[0]), b)
+        native(self.norm, 'dec_routed_act_padded' if b >= 8 else 'dec_routed_act', (first.storage[2],t['sorted_probability'],second.storage[0]), b)
         second(ws)
         native(self.norm, 'dec_routed_combine', (second.storage[2],t['inverse'],t['out']), b)
         main.wait_event(done)

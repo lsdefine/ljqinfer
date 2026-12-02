@@ -415,9 +415,9 @@ class NativeDSpark:
         self.operators[j,'shared_up'](workspace)
         self._leaf('dec_swiglu',(r['shared_gate'],r['shared_up'],r['shared_act']),(b,288,10.0))
         self.operators[j,'shared_down'](workspace)
+        r['routed_sum'].add_(r['shared_sum'])
         self.parallel.sum(r['routed_sum'])
-        self.parallel.sum(r['shared_sum'])
-        self._leaf('dec_moe_finish',(r['routed_sum'],r['shared_sum'],r['moe_out']),(b,))
+        self._leaf('dec_tp_cast',(r['routed_sum'],r['moe_out']),(b,))
 
     def _greedy(self,step):
         r = self.resources

@@ -16,7 +16,7 @@ extern "C" __global__ __aicore__ void finish_kernel(GM_ADDR C,GM_ADDR I,GM_ADDR 
  if(first>=rows)return;
  const uint32_t count=rows-first<4?rows-first:4;
  TPipe pipe;TBuf<TPosition::VECCALC> bf,bi,bt,bs,bo;
- pipe.InitBuffer(bf,32);pipe.InitBuffer(bi,32);pipe.InitBuffer(bt,32);pipe.InitBuffer(bs,32);pipe.InitBuffer(bo,rows*8+32);
+ pipe.InitBuffer(bf,32);pipe.InitBuffer(bi,32);pipe.InitBuffer(bt,128);pipe.InitBuffer(bs,32);pipe.InitBuffer(bo,rows*8+32);
  auto fb=bf.Get<float>();auto ib=bi.Get<int64_t>();auto tb=bt.Get<float>();auto sb=bs.Get<int32_t>();auto ob=bo.Get<int64_t>();
  GlobalTensor<float> cg,tg;GlobalTensor<int64_t> ig,og,gg;GlobalTensor<int32_t> sg;
  gg.SetGlobalBuffer((__gm__ int64_t*)G);cg.SetGlobalBuffer((__gm__ float*)C);ig.SetGlobalBuffer((__gm__ int64_t*)I);tg.SetGlobalBuffer((__gm__ float*)T);sg.SetGlobalBuffer((__gm__ int32_t*)S);og.SetGlobalBuffer((__gm__ int64_t*)O);
@@ -49,5 +49,43 @@ extern "C" __global__ __aicore__ void advance_seed(GM_ADDR S){
 extern "C" int dec_top_p_finish(void* stream,void* cdf,void* ids,void* temp,void* seed,void* out,void* greedy,uint32_t rows,uint32_t n){
  if(!stream||!cdf||!ids||!temp||!seed||!out||!greedy||rows<6||rows>96||rows%6||n!=129280)return -1;
  finish_kernel<<<(rows+3)/4,nullptr,stream>>>((uint8_t*)cdf,(uint8_t*)ids,(uint8_t*)temp,(uint8_t*)seed,(uint8_t*)out,(uint8_t*)greedy,rows,n);
+ advance_seed<<<1,nullptr,stream>>>((uint8_t*)seed);return 0;
+}
+
+extern "C" __global__ __aicore__ void finish_shard_kernel(GM_ADDR C,GM_ADDR I,GM_ADDR T,GM_ADDR S,GM_ADDR O,GM_ADDR G,
+ uint32_t local_rows,uint32_t row_offset,uint32_t total_rows,uint32_t n){
+ const uint32_t first=GetBlockIdx()*4;
+ if(first>=local_rows)return;
+ const uint32_t count=local_rows-first<4?local_rows-first:4;
+ TPipe pipe;TBuf<TPosition::VECCALC> bf,bi,bt,bs,bo;
+ pipe.InitBuffer(bf,32);pipe.InitBuffer(bi,32);pipe.InitBuffer(bt,128);pipe.InitBuffer(bs,32);pipe.InitBuffer(bo,local_rows*8+32);
+ auto fb=bf.Get<float>();auto ib=bi.Get<int64_t>();auto tb=bt.Get<float>();auto sb=bs.Get<int32_t>();auto ob=bo.Get<int64_t>();
+ GlobalTensor<float> cg,tg;GlobalTensor<int64_t> ig,og,gg;GlobalTensor<int32_t> sg;
+ gg.SetGlobalBuffer((__gm__ int64_t*)G);cg.SetGlobalBuffer((__gm__ float*)C);ig.SetGlobalBuffer((__gm__ int64_t*)I);
+ tg.SetGlobalBuffer((__gm__ float*)T);sg.SetGlobalBuffer((__gm__ int32_t*)S);og.SetGlobalBuffer((__gm__ int64_t*)O);
+ DataCopyPad(sb,sg,DataCopyExtParams{1,4,0,0,0},DataCopyPadExtParams<int32_t>{false,0,0,0});
+ DataCopyPad(tb,tg,DataCopyExtParams{1,(total_rows/6)*4,0,0,0},DataCopyPadExtParams<float>{false,0,0,0});
+ SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);uint32_t seed=uint32_t(sb.GetValue(0));
+ for(uint32_t lr=first;lr<first+count;++lr){
+  uint32_t grow=row_offset+lr;
+  if(grow>=total_rows){ob.SetValue(lr-first,0);continue;}
+  uint32_t pick=n-1;
+  if(tb.GetValue(grow/6)>0){
+   float total=getf(cg,fb,lr*n+n-1);uint32_t k=upper(cg,fb,lr,n,0.05f);if(k>=n)k=n-1;
+   float tail=k?getf(cg,fb,lr*n+k-1):0.f;
+   uint32_t h=mix(mix(grow^(seed*2654435761u+0x9E3779B9u))+0x85EBCA6Bu);
+   float u=float(int32_t(h>>8))*5.9604645e-8f+2.9802322e-8f;
+   float target=tail+(total-tail)*u;pick=upper(cg,fb,lr,n,target);if(pick>=n)pick=n-1;
+  }
+  ob.SetValue(lr-first,tb.GetValue(grow/6)>0?geti(ig,ib,lr*n+pick):geti(gg,ib,lr));
+ }
+ SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+ DataCopyPad(og[first],ob,DataCopyExtParams{1,count*8,0,0,0});
+}
+extern "C" int dec_top_p_finish_shard(void* stream,void* cdf,void* ids,void* temp,void* seed,void* out,void* greedy,
+ uint32_t local_rows,uint32_t row_offset,uint32_t total_rows,uint32_t n){
+ if(!stream||!cdf||!ids||!temp||!seed||!out||!greedy||!local_rows||total_rows<6||total_rows>192||total_rows%6||n!=129280)return -1;
+ finish_shard_kernel<<<(local_rows+3)/4,nullptr,stream>>>((uint8_t*)cdf,(uint8_t*)ids,(uint8_t*)temp,(uint8_t*)seed,
+  (uint8_t*)out,(uint8_t*)greedy,local_rows,row_offset,total_rows,n);
  advance_seed<<<1,nullptr,stream>>>((uint8_t*)seed);return 0;
 }

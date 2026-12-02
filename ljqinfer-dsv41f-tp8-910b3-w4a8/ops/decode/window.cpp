@@ -541,12 +541,12 @@ __global__ __aicore__ void validate(GM_ADDR R,GM_ADDR P,GM_ADDR T,GM_ADDR C,
  uint32_t B,uint32_t S,uint32_t pages,uint32_t mp,uint32_t pt,uint32_t limit,uint32_t sources){
  if(GetBlockIdx()!=0)return;
  TPipe pipe;TBuf<TPosition::VECCALC> mb,pb,tb;
- pipe.InitBuffer(mb,B*64);pipe.InitBuffer(pb,32);pipe.InitBuffer(tb,256*8);
+ pipe.InitBuffer(mb,B*64);pipe.InitBuffer(pb,32);pipe.InitBuffer(tb,2048*8);
  auto m=mb.Get<int64_t>();auto pos=pb.Get<int32_t>();auto tmp=tb.Get<int64_t>();
  read_meta(m,R,B*M);
  GlobalTensor<int32_t> pg;pg.SetGlobalBuffer((__gm__ int32_t*)P);
  GlobalTensor<int64_t> table,out;table.SetGlobalBuffer((__gm__ int64_t*)T);out.SetGlobalBuffer((__gm__ int64_t*)C);
- int64_t err=0,ids[16],owners[16];uint32_t used=0;
+ int64_t err=0,ids[64],owners[64];uint32_t used=0;int64_t min_id=0x7fffffffffffffffLL,max_id=-1;uint64_t bm[256];for(uint32_t i=0;i<256;i++)bm[i]=0;
  for(uint32_t b=0;b<B&&!err;b++){
   uint32_t off=b*M;int64_t active=m.GetValue(off+4),slot=m.GetValue(off),start=m.GetValue(off+1),n=m.GetValue(off+2);
   if(m.GetValue(off+5)){err=105;break;}
@@ -570,12 +570,23 @@ __global__ __aicore__ void validate(GM_ADDR R,GM_ADDR P,GM_ADDR T,GM_ADDR C,
  }
  // Enforce exclusive physical page ownership, including inactive slots and old
  // logical pages: a malformed table must not corrupt another request's history.
- for(uint64_t off=0;off<uint64_t(S)*mp&&!err&&used;off+=256){
-  uint32_t n=uint64_t(S)*mp-off<256?uint64_t(S)*mp-off:256;
+ for(uint32_t k=0;k<used;k++){
+  int64_t id=ids[k];
+  if(id<min_id)min_id=id;
+  if(id>max_id)max_id=id;
+  if(uint64_t(id)<16384ULL)bm[uint64_t(id)>>6]|=(1ULL<<(uint64_t(id)&63ULL));
+ }
+ for(uint64_t off=0;off<uint64_t(S)*mp&&!err&&used;off+=2048){
+  uint32_t n=uint64_t(S)*mp-off<2048?uint64_t(S)*mp-off:2048;
   DataCopyPad(tmp,table[off],DataCopyExtParams{1,n*8,0,0,0},DataCopyPadExtParams<int64_t>{false,0,0,0});
   SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-  for(uint32_t j=0;j<n&&!err;j++)for(uint32_t k=0;k<used;k++)
-   if(tmp.GetValue(j)==ids[k]&&int64_t(off+j)!=owners[k]){err=106;break;}
+  for(uint32_t j=0;j<n&&!err;j++){
+   int64_t v=tmp.GetValue(j);
+   if(v<min_id||v>max_id)continue;
+   if(uint64_t(v)<16384ULL&&!(bm[uint64_t(v)>>6]&(1ULL<<(uint64_t(v)&63ULL))))continue;
+   for(uint32_t k=0;k<used;k++)
+    if(v==ids[k]&&int64_t(off+j)!=owners[k]){err=106;break;}
+  }
   SetFlag<HardEvent::S_MTE2>(EVENT_ID0);WaitFlag<HardEvent::S_MTE2>(EVENT_ID0);
  }
  for(uint32_t b=0;b<B;b++)m.SetValue(b*M+5,err);
@@ -586,7 +597,7 @@ template<class V> __aicore__ inline void copy_row(LocalTensor<V> tmp,int64_t src
  GlobalTensor<V> s,d;s.SetGlobalBuffer((__gm__ V*)src);d.SetGlobalBuffer((__gm__ V*)dst);
  DataCopy(tmp,s[si*dim],int32_t(dim));
  SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
- DataCopy(d[di*dim],tmp,int32_t(dim));PipeBarrier<PIPE_ALL>();
+ DataCopy(d[di*dim],tmp,int32_t(dim));SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
 }
 __global__ __aicore__ void apply(GM_ADDR C,GM_ADDR D,GM_ADDR T,uint32_t B,uint32_t N,
  uint32_t mp,uint32_t pt,uint32_t ring,uint32_t pad,uint32_t blocks){

@@ -1,4 +1,7 @@
-"""Page-locked host arena: allocate the pages once, reuse them forever.
+"""ljqinfer 通用页锁主机内存池（跨仓库统一文件，不改目录结构，各引擎保持逐字节一致）。
+与 strategy/cold_kv_core.py、strategy/cold_kv.py 共同构成模型无关、硬件无关的 CPU 冷缓存组件。
+
+Page-locked host arena: allocate the pages once, reuse them forever.
 
 Pinned staging only pays off when the page-locked pages outlive the copy
 that fills them.  Calling ``torch.empty(..., pin_memory=True)`` per write

@@ -1,6 +1,7 @@
 """Same frozen-core regression in both repositories; no torch required."""
 import ast
 import hashlib
+import importlib.util
 import pathlib
 import unittest
 from strategy.cold_kv_core import ColdCache, Field, CacheCapacityError
@@ -97,12 +98,33 @@ class CoreContract(unittest.TestCase):
     def test_core_is_frozen_and_standard_library_only(self):
         root = pathlib.Path(__file__).resolve().parents[1]
         source = root/'strategy/cold_kv_core.py'
-        expected = 'b4dbd5850b94b4c1d067947c20d45b281bfbcb826ab3e805f0e5182eafe5cf87'
-        self.assertEqual(hashlib.sha256(source.read_bytes()).hexdigest(), expected)
-        tree = ast.parse(source.read_text())
+        expected = {
+            'strategy/cold_kv_core.py': 'c04da8114eebad2ed0ce70a3fb475e53290860b8e0b7c0e27f44fe4dda60066d',
+            'strategy/cold_kv.py': '24893a55242519104e43c3f642899a66a0afa6aa5c74e368bc17a9ed8e67484b',
+            'strategy/host_arena.py': 'fa4d67e4cffbdbf5b35cb20ffb9a314a367f95295f4dc3fbb202b3b791d87f2b',
+        }
+        root = pathlib.Path(__file__).resolve().parent.parent
+        for rel, digest in expected.items():
+            path = root / rel
+            self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), digest, rel)
+        tree = ast.parse(source.read_text(encoding='utf-8'))
         imports = [n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
         self.assertEqual(set(imports), {'dataclasses', 'threading'})
         self.assertFalse(any(isinstance(n, ast.Import) for n in ast.walk(tree)))
+        forbidden = ('torch_npu', 'torch.cuda', 'torch.distributed', 'triton', 'model')
+        for rel in ('strategy/cold_kv.py', 'strategy/host_arena.py'):
+            mod_tree = ast.parse((root / rel).read_text(encoding='utf-8'))
+            mod_imports = set()
+            for n in ast.walk(mod_tree):
+                if isinstance(n, ast.Import):
+                    mod_imports.update(a.name for a in n.names)
+                elif isinstance(n, ast.ImportFrom) and n.module:
+                    mod_imports.add(n.module)
+            for mod in mod_imports:
+                self.assertFalse(
+                    any(mod == bad or mod.startswith(bad + '.') for bad in forbidden),
+                    f'{rel} imported hardware/model dependency {mod}',
+                )
 
 
     def test_radix_mid_edge_fork_and_split(self):
@@ -184,6 +206,89 @@ class CoreContract(unittest.TestCase):
         with c.lookup([999_999_999], namespace='m') as hit:
             self.assertEqual(hit.token_count, 0)
             self.assertEqual(hit.matched_tokens, 0)
+
+    def test_clip_slices_and_stats(self):
+        c, _ = self.make(64)
+        base = list(range(1, 13))           # 12 tokens [0..12)
+        branch = base[:5] + list(range(100, 111))  # 16 tokens: [0..5) + [5..16)
+        self.put(c, base)
+        self.put(c, branch)
+        with c.lookup(branch, namespace='test') as lease:
+            self.assertEqual(lease.matched_tokens, 16)
+            # Chunked ratio=1 slices across two backing entries.
+            self.assertEqual(c.slices(lease, 0, 16), [(1, 0, 5, 0, 5), (2, 5, 16, 0, 11)])
+            self.assertEqual(c.slices(lease, 3, 9), [(1, 3, 5, 3, 5), (2, 5, 9, 0, 4)])
+            # Non-aligned entry.start (s0=5) with compression ratio=4.
+            self.assertEqual(c.slices(lease, 0, 16, ratio=4), [(1, 0, 5, 0, 1), (2, 5, 16, 0, 3)])
+            self.assertEqual(c.slices(lease, 4, 12, ratio=4), [(2, 5, 12, 0, 2)])
+            # Clipping shrinks active read extent cleanly and validates bounds.
+            lease.clip(10)
+            self.assertEqual(lease.token_count, 10)
+            self.assertEqual(c.slices(lease), [(1, 0, 5, 0, 5), (2, 5, 10, 0, 5)])
+            with self.assertRaises(ValueError):
+                lease.clip(17)
+            with self.assertRaises(ValueError):
+                c.slices(lease, 0, 11)
+            lease.clip(0)
+            self.assertEqual(c.spans(lease), [])
+            self.assertEqual(c.slices(lease), [])
+        st = c.stats()
+        self.assertEqual(st['entries'], 2)
+        self.assertEqual(st['stores'], 2)
+        self.assertEqual(st['evictions'], 0)
+        self.assertGreaterEqual(st['hits'], 2)
+        self.assertGreaterEqual(st['hit_tokens'], 21)
+
+    @unittest.skipUnless(importlib.util.find_spec('torch') is not None, 'torch optional')
+    def test_pack_slices_multi_ratio_and_ndim(self):
+        import torch
+        from strategy.cold_kv import ColdCache as TorchColdCache, pack_slices, packed_bytes
+
+        fields = [
+            Field(('kv', 0), (None, 2, 4), torch.bfloat16),
+            Field(('cmp', 0), (None, 3), torch.int16),
+        ]
+        c = TorchColdCache(fields, budget_bytes=1 << 20, namespace='pack', pin_memory=False)
+        kv1 = torch.arange(10 * 2 * 4, dtype=torch.int16).view(10, 2, 4).to(torch.bfloat16)
+        cmp1 = torch.arange(2 * 3, dtype=torch.int16).view(2, 3)  # 10 // 4 = 2
+        with c.lookup([], namespace='pack') as root:
+            with c.prepare(root, list(range(10))) as tx:
+                tx.write(('kv', 0), kv1)
+                tx.write(('cmp', 0), cmp1)
+                tx.commit()
+        kv2 = (torch.arange(7 * 2 * 4, dtype=torch.int16).view(7, 2, 4) + 1000).to(torch.bfloat16)
+        cmp2 = torch.arange(2 * 3, dtype=torch.int16).view(2, 3) + 500  # 12//4 - 5//4 = 2
+        with c.lookup(list(range(5)), namespace='pack') as pref:
+            with c.prepare(pref, list(range(100, 107))) as tx:
+                tx.write(('kv', 0), kv2)
+                tx.write(('cmp', 0), cmp2)
+                tx.commit()
+
+        seq = list(range(5)) + list(range(100, 107))
+        keys = [('kv', 0), ('cmp', 0)]
+        ratios = {('kv', 0): 1, ('cmp', 0): 4}
+        with c.lookup(seq, namespace='pack') as lease:
+            spans = c.spans(lease)
+            total = packed_bytes(c, keys, spans, 0, 12, ratios=ratios)
+            buf = torch.empty(total, dtype=torch.uint8)
+            written, idx = pack_slices(buf, c, keys, spans, 0, 12, ratios=ratios)
+            self.assertEqual(written, total)
+            self.assertEqual(idx, 0)
+            exp_kv = torch.cat([kv1[:5], kv2], dim=0).contiguous().view(torch.uint8).reshape(-1)
+            exp_cmp = torch.cat([cmp1[:1], cmp2], dim=0).contiguous().view(torch.uint8).reshape(-1)
+            self.assertTrue(torch.equal(buf, torch.cat([exp_kv, exp_cmp])))
+            # Chunked packing [0, 6) + [6, 12) matches exact sub-slices.
+            b0 = packed_bytes(c, keys, spans, 0, 6, ratios=ratios)
+            b1 = packed_bytes(c, keys, spans, 6, 12, ratios=ratios)
+            self.assertEqual(b0 + b1, total)
+            dst0 = torch.empty(b0, dtype=torch.uint8)
+            dst1 = torch.empty(b1, dtype=torch.uint8)
+            w0, i0 = pack_slices(dst0, c, keys, spans, 0, 6, ratios=ratios, span_idx=0)
+            w1, i1 = pack_slices(dst1, c, keys, spans, 6, 12, ratios=ratios, span_idx=i0)
+            self.assertEqual((w0, w1), (b0, b1))
+            self.assertGreaterEqual(i1, 1)
+            with self.assertRaises(ValueError):
+                pack_slices(torch.empty(total - 1, dtype=torch.uint8), c, keys, spans, 0, 12, ratios=ratios)
 
 if __name__ == '__main__':
     unittest.main()

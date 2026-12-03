@@ -1,6 +1,18 @@
-"""通用冷缓存内存管理：新模型、新硬件无需修改本文件，两仓保持一致。
-模型布局与设备搬运在外部适配；公共修复须同步并通过同一套回归。
-Backend.copy 须在异步复制前登记可 synchronize() 的 waiter（含异常路径）。
+"""ljqinfer 通用 CPU 冷缓存核心（跨仓库统一文件，不改目录结构，各引擎保持逐字节一致）。
+
+范围与边界（严格模型无关、硬件无关，仅依赖 Python 标准库）：
+- 前缀检测与索引：压缩基数树（O(depth) 节点，1M token 毫秒级匹配，驱逐自动合并边）
+- 租约与切片规划：pin_endpoint / Lease.clip / spans / slices（支持任意 [left, right) 与压缩比）
+- 事务写入与容量治理：Store（prepare/write/commit/abort + 异步 waiter 同步）与 LRU 叶驱逐
+- 运行观测：stats() 统一输出命中、驱逐与容量指标
+
+配套共享文件（同属本通用组件，跨引擎保持逐字节一致）：
+- strategy/cold_kv.py    : Torch 纯 CPU 载荷适配器与分片打包（pack_slices / packed_bytes）
+- strategy/host_arena.py : 页锁主机内存池（HostArena）
+- tests/test_cold_core_contract.py : 纯标准库约束、硬件无关约束与 SHA256 一致性回归
+
+模型布局与设备搬运在各引擎外部适配；Backend.copy 须在异步复制前登记可 synchronize() 的 waiter（含异常路径）。
+公共修复须同步全仓并通过同一套回归。
 """
 from dataclasses import dataclass, field
 from threading import RLock
@@ -107,6 +119,14 @@ class Lease:
     def token_count(self):
         return self.end
 
+    def clip(self, end):
+        """Shrink this lease to a shorter prefix length ``0 <= end <= matched_tokens``."""
+        end = int(end)
+        if not 0 <= end <= self.matched_tokens:
+            raise ValueError('clipped prefix outside matched lease extent')
+        self.end = end
+        return self
+
     def close(self):
         with self.cache.lock:
             if self.closed:
@@ -204,6 +224,7 @@ class Store:
             if c.shm is not None:
                 c.blocks[i] = tuple(self.staged.values())
             c.used_bytes += size
+            c._stores += 1
             c.active, self.closed = None, True
             self.written, self.staged = {}, {}
             return i
@@ -251,6 +272,11 @@ class ColdCache:
         self.active, self.lock = None, RLock()
         # Arena/rank ownership is a caller policy, not a cache assumption.
         self.shm, self.blocks = shm, {}
+        self._lookups = 0
+        self._hits = 0
+        self._hit_tokens = 0
+        self._stores = 0
+        self._evictions = 0
 
     def _validate(self, lease):
         if lease.cache is not self or lease.closed:
@@ -355,20 +381,73 @@ class ColdCache:
                     raise RuntimeError('trie path has no live backing entry')
             lease = self.pin_endpoint(best, namespace=namespace, end=matched)
             lease.tokens = tokens
+            self._lookups += 1
+            if matched:
+                self._hits += 1
+                self._hit_tokens += matched
             return lease
 
     def spans(self, lease):
         """Disjoint backing slices, clipping covering ancestors at branch starts."""
-        self._validate(lease)
-        end, spans = lease.token_count, []
-        for i in reversed(lease.ids):
-            e = self.entries[i]
-            if end > e.start:
-                spans.append((i, e.start, end))
-                end = e.start
-        if end:
-            raise ValueError('incomplete cold backing chain')
-        return list(reversed(spans))
+        with self.lock:
+            self._validate(lease)
+            end, spans = lease.token_count, []
+            for i in reversed(lease.ids):
+                e = self.entries[i]
+                if end > e.start:
+                    spans.append((i, e.start, end))
+                    end = e.start
+            if end:
+                raise ValueError('incomplete cold backing chain')
+            return list(reversed(spans))
+
+    def slices(self, lease, left=0, right=None, ratio=1):
+        """Clipped read plan for ``[left, right)`` within ``lease``.
+
+        Returns ``[(entry_id, dst_start, dst_end, src_start, src_end), ...]``
+        where ``src_start`` / ``src_end`` are entry-local row indices under
+        compression factor ``ratio`` (default 1: token-aligned rows).
+        """
+        ratio = int(ratio)
+        if ratio < 1:
+            raise ValueError('ratio must be >= 1')
+        with self.lock:
+            self._validate(lease)
+            limit = lease.token_count
+            left = int(left)
+            right = limit if right is None else int(right)
+            if not 0 <= left <= right <= limit:
+                raise ValueError('slice bounds outside leased prefix')
+            if left == right:
+                return []
+            out = []
+            for entry_id, s0, s1 in self.spans(lease):
+                if s1 <= left:
+                    continue
+                if s0 >= right:
+                    break
+                a = left if left > s0 else s0
+                b = right if right < s1 else s1
+                src_start = a // ratio - s0 // ratio
+                src_end = b // ratio - s0 // ratio
+                if src_end > src_start:
+                    out.append((entry_id, a, b, src_start, src_end))
+            return out
+
+    def stats(self):
+        """Snapshot of live occupancy and cumulative CPU cache counters."""
+        with self.lock:
+            return {
+                'entries': len(self.entries),
+                'nodes': len(self.nodes),
+                'used_bytes': self.used_bytes,
+                'budget_bytes': self.budget_bytes,
+                'lookups': self._lookups,
+                'hits': self._hits,
+                'hit_tokens': self._hit_tokens,
+                'stores': self._stores,
+                'evictions': self._evictions,
+            }
 
     def lookup_suffix(self, parent, tokens, *, namespace):
         """Return a lease for an exact appended endpoint, or None."""
@@ -465,6 +544,7 @@ class ColdCache:
         for block in self.blocks.pop(e.id, ()):
             self.shm.free(*block)
         self.used_bytes -= e.nbytes
+        self._evictions += 1
         node = e.node
         self.nodes[node].entry = 0
         while node and not self.nodes[node].entry and not self.nodes[node].children:

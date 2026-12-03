@@ -7331,3 +7331,15 @@ Verified:
 - Live A23 TP8 ~960k-token warm hit: cache_lookup_seconds 1.318s -> 0.0435s (30.3x),
   engine prefill_seconds 2.649s -> 1.250s, 3/3 needle recall exact.
 ```
+
+---
+
+```text
+config: set SLOTS=8 (max B=8, DECODE_BATCHES=(1,2,4,8)) for decode TPS floor
+```
+
+---
+
+```text
+decode: raise hot KV pool to 1.50M (3<<19) for SLOTS=8
+```

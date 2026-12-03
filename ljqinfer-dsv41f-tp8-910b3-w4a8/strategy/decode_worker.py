@@ -23,7 +23,7 @@ RANKS_PER_NODE = 8          # one TP8 engine instance per host
 # Slot capacity & decode graph buckets (user-configurable up to KERNEL_MAX_BATCH).
 # Decode fast paths (attention, W13/W2 direct/padded, BF16 router, indexer)
 # activate automatically by batch-size threshold for any configured bucket.
-POOL_TOKENS, SLOTS, MAX_SEQ = 615 * 2048, 16, 1 << 20  # 1,259,520 (~1.20M) hot KV tokens
+POOL_TOKENS, SLOTS, MAX_SEQ = 3 << 19, 8, 1 << 20  # 1,572,864 (1.50M) hot KV tokens
 CHUNK, REPLAY, MAX_BATCH = 8192, 128, SLOTS
 if not (1 <= SLOTS <= KERNEL_MAX_BATCH):
     raise ValueError(f'SLOTS={SLOTS} must be in 1..{KERNEL_MAX_BATCH}')

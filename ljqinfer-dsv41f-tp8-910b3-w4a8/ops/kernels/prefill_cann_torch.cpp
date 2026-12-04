@@ -44,6 +44,16 @@ struct Descriptors {
         TORCH_CHECK(d,"packed INT4 descriptor failed");
         tensors.push_back(d);return d;
     }
+    aclTensor* packed_nz(const Tensor& t,int64_t outputs) {
+        int64_t e=t.size(0),k=t.size(1),n=outputs;
+        int64_t shape[]={e,k,n};
+        int64_t stride[]={k*n,n,1};
+        int64_t storage[]={e,(n+63)/64,(k+15)/16,16,64};
+        auto* d=aclCreateTensor(shape,3,ACL_INT4,stride,0,static_cast<aclFormat>(29),
+                                storage,5,t.data_ptr());
+        TORCH_CHECK(d,"packed INT4 NZ descriptor failed");
+        tensors.push_back(d);return d;
+    }
     aclTensor* add(const Tensor& t) {
         aclDataType dtype;
         switch(t.scalar_type()) {
@@ -148,23 +158,33 @@ Tensor grouped_int4(const Tensor& x,const Tensor& weight,const Tensor& scale,
     check(x);c10::DeviceGuard guard(x.device());
     for(const auto& t:{weight,scale,bias,token_scale,counts})
         TORCH_CHECK(t.device()==x.device() && t.is_contiguous(),"GMM device/layout mismatch");
+    bool nz=weight.scalar_type()==at::kChar;
     TORCH_CHECK(x.dim()==2 && x.is_contiguous() && x.scalar_type()==at::kChar &&
-                weight.dim()==3 && weight.scalar_type()==at::kInt &&
+                weight.dim()==3 && (weight.scalar_type()==at::kInt || nz) &&
                 scale.dim()==3 && scale.size(1)==1 && scale.scalar_type()==at::kLong &&
                 bias.dim()==2 && bias.scalar_type()==at::kFloat &&
                 token_scale.dim()==1 && token_scale.numel()==x.size(0) &&
                 token_scale.scalar_type()==at::kFloat && counts.dim()==1 &&
                 counts.scalar_type()==at::kLong,"GMM tensor contract mismatch");
     auto e=weight.size(0), k=weight.size(1), n=scale.size(2);
-    TORCH_CHECK(k==x.size(1) && k%64==0 && n%64==0 && weight.size(2)*8==n &&
+    TORCH_CHECK(k==x.size(1) && k%64==0 && n%64==0 &&
+                (nz ? weight.size(2)*2==n : weight.size(2)*8==n) &&
                 scale.size(0)==e && bias.size(0)==e && bias.size(1)==n && counts.numel()==e,"GMM geometry mismatch");
     auto out=at::empty({x.size(0),n},x.options().dtype(at::kHalf));
     auto d=std::make_shared<Descriptors>();
-    auto* xs=d->list(d->add(x));auto* ws=d->list(d->packed(weight,n));
+    auto* xs=d->list(d->add(x));
+    auto* ws=d->list(nz ? d->packed_nz(weight,n) : d->packed(weight,n));
     auto* bs=d->list(d->add(bias));auto* ss=d->list(d->add(scale));
     auto* ts=d->list(d->add(token_scale));auto* groups=d->add(counts);
-    auto* ys=d->list(d->add(out));int64_t tuning[]={0,1};
-    d->tuning=aclCreateIntArray(tuning,2);TORCH_CHECK(d->tuning,"GMM tuning allocation failed");
+    auto* ys=d->list(d->add(out));
+    if(nz) {
+        int64_t tuning[]={0,0,-1};
+        d->tuning=aclCreateIntArray(tuning,3);
+    } else {
+        int64_t tuning[]={0,1};
+        d->tuning=aclCreateIntArray(tuning,2);
+    }
+    TORCH_CHECK(d->tuning,"GMM tuning allocation failed");
     uint64_t bytes=0;aclOpExecutor* executor=nullptr;
     auto status=aclnnGroupedMatmulV5GetWorkspaceSize(xs,ws,bs,ss,nullptr,nullptr,nullptr,
         ts,groups,nullptr,nullptr,nullptr,3,0,1,0,d->tuning,ys,nullptr,nullptr,&bytes,&executor);

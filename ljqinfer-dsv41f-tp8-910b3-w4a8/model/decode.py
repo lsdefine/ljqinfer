@@ -223,8 +223,10 @@ class NativeDecode:
             kp,n = 320,5120
         else:
             raise ValueError('not a routed expert projection')
+        nz = weight.dtype == torch.int8
+        wspec = ((e,kp,n//2),torch.int8) if nz else ((e,kp,n//8),torch.int32)
         for value,shape,dtype in ((scale,(e,n),torch.float32),
-                                  (weight,(e,kp,n//8),torch.int32),
+                                  (weight,*wspec),
                                   (bias,(e,n),torch.float32)):
             if (tuple(value.shape)!=shape or value.dtype!=dtype
                     or value.device!=self.weights.device or not value.is_contiguous()

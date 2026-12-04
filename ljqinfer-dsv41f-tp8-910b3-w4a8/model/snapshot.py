@@ -12,6 +12,7 @@ import time
 import numpy as np
 import torch
 from .checkpoint_weights import LAYOUT_ABI, atomic_json, digest, tensor_spec
+from .routed_layout import hp_to_nz, is_routed_weight, routed_gmm_mode
 from .wcache import WeightCache, identity, require_memory
 
 
@@ -156,10 +157,14 @@ def load_snapshot(weights, root, *, verify_copy=False):
             if not np.array_equal(device[offset:end].cpu().numpy(), mm[offset:end]):
                 raise ValueError('snapshot H2D byte mismatch')
     data = {}
+    nz_routed = routed_gmm_mode() == 'nz'
     for name, ref in refs.items():
         dtype = getattr(torch, ref['dtype'].removeprefix('torch.'))
         begin, length = ref['offset'], ref['nbytes']
-        data[name] = device[begin:begin + length].view(dtype).reshape(ref['shape'])
+        t = device[begin:begin + length].view(dtype).reshape(ref['shape'])
+        if nz_routed and is_routed_weight(name) and t.dtype == torch.int32 and t.ndim == 3:
+            t = hp_to_nz(t, out=device[begin:begin + length])
+        data[name] = t
     weights.data = data
     weights.specs = {n: {k: v for k, v in s.items() if k != 'offset'} for n, s in refs.items()}
     weights._snapshot_storage = device

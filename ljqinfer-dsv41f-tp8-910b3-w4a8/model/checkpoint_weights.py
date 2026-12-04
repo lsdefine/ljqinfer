@@ -270,6 +270,8 @@ class DeviceWeights:
         # Builders and anyone suspecting a bad cache pass verify_hashes=True.
         if self.data:
             raise RuntimeError('weights already loaded')
+        from .routed_layout import hp_to_nz, is_routed_weight, routed_gmm_mode
+        nz_routed = routed_gmm_mode() == 'nz'
         cache = WeightCache(self.cache_root)
         for i, unit in enumerate(self.manifest['units']):
             expected = identity(source=self.manifest['source_sha256'], unit=unit['unit'],
@@ -289,6 +291,8 @@ class DeviceWeights:
                     # Whole-buffer bitwise roundtrip, not sparse samples or float equality.
                     if not torch.equal(dev.cpu().view(torch.uint8), cpu.view(torch.uint8)):
                         raise ValueError('H2D byte verification failed: ' + name)
+                if nz_routed and is_routed_weight(name) and dev.dtype == torch.int32 and dev.ndim == 3:
+                    dev = hp_to_nz(dev)
                 self.data[name] = dev
                 self.specs[name] = unit['tensors'][name]
             del tensors

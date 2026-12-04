@@ -40,8 +40,9 @@ class W4A8GroupedMatmul:
             projected = out
         elif projected is None:
             raise ValueError('BF16 output needs caller-owned FP16 projection storage')
+        nz = weight.dtype == torch.int8
         specs = ((x, (m,k), torch.bfloat16),
-                 (weight, (e,kp,n//8), torch.int32),
+                 (weight, (e,kp,n//2) if nz else (e,kp,n//8), torch.int8 if nz else torch.int32),
                  (scale, (e,1,n), torch.int64),
                  (bias, (e,n), torch.float32),
                  (ends, (e,), torch.int64),
@@ -86,10 +87,18 @@ class W4A8GroupedMatmul:
             self._plan('DynamicQuant', [P]*4,
                        self._tensor(x), P(), self._tensor(quantized if direct else raw_quantized),
                        self._tensor(token_scale))
-            # The prepared HP ABI exposes NZ bytes through an ND INT4 logical
-            # descriptor, as the torch_npu int32-packed interface does.
-            w = self._tensor(weight, shape=(e,kp,n), stride=(kp*n,n,1), dtype=29)
-            tuning = _fn('aclCreateIntArray', [P,U], P)((I*2)(0,1), 2)
+            if nz:
+                # Standard INT4 FRACTAL_NZ (format=29) + tuning=[0,0,-1]:
+                # avoids 910B4-1 HP kernel 507015 while keeping full throughput.
+                w = self._tensor(weight, shape=(e,kp,n), stride=(kp*n,n,1),
+                                 dtype=29, fmt=29,
+                                 storage=(e,(n+63)//64,(kp+15)//16,16,64))
+                tuning = _fn('aclCreateIntArray', [P,U], P)((I*3)(0,0,-1), 3)
+            else:
+                # The prepared HP ABI exposes NZ bytes through an ND INT4 logical
+                # descriptor, as the torch_npu int32-packed interface does.
+                w = self._tensor(weight, shape=(e,kp,n), stride=(kp*n,n,1), dtype=29)
+                tuning = _fn('aclCreateIntArray', [P,U], P)((I*2)(0,1), 2)
             if not tuning:
                 raise RuntimeError('CANN tuning descriptor failed')
             self.handles.append(('aclDestroyIntArray', tuning))
@@ -104,13 +113,16 @@ class W4A8GroupedMatmul:
             self.close()
             raise
 
-    def _tensor(self, t, *, shape=None, stride=None, dtype=None):
+    def _tensor(self, t, *, shape=None, stride=None, dtype=None,
+                fmt=2, storage=None):
         shape = tuple(t.shape) if shape is None else shape
         stride = tuple(t.stride()) if stride is None else stride
+        storage = shape if storage is None else storage
         dims, steps = (I*len(shape))(*shape), (I*len(stride))(*stride)
+        sdims = dims if storage is shape else (I*len(storage))(*storage)
         h = _fn('aclCreateTensor', [P,U,C.c_int,P,I,C.c_int,P,U,P], P)(
             dims, len(shape), _DT[t.dtype] if dtype is None else dtype,
-            steps, 0, 2, dims, len(shape), P(t.data_ptr()))
+            steps, 0, fmt, sdims, len(storage), P(t.data_ptr()))
         if not h:
             raise RuntimeError('CANN projection tensor descriptor failed')
         self.handles.append(('aclDestroyTensor', h))

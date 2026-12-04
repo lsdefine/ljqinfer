@@ -15,7 +15,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 _TN = os.path.dirname(torch_npu.__file__)
 _CANN = os.environ.get('ASCEND_HOME_PATH',
                        '/usr/local/Ascend/ascend-toolkit/latest')
-_BUILD = os.environ.get('LJQ_QLAUNCH_BUILD', '/data/custom_ops/qbuild')
+_BUILD = os.environ.get('LJQ_QLAUNCH_BUILD') or None
 
 _module = None
 
@@ -26,7 +26,8 @@ def _load():
     if _module is None:
         from torch.utils.cpp_extension import load
         abi = int(torch._C._GLIBCXX_USE_CXX11_ABI)
-        os.makedirs(_BUILD, exist_ok=True)
+        if _BUILD:
+            os.makedirs(_BUILD, exist_ok=True)
         _module = load(
             name='qlaunch',
             sources=[os.path.join(_HERE, 'kernels', 'qlaunch.cpp')],

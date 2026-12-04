@@ -17,9 +17,9 @@ __aicore__ inline void cache(GM_ADDR p) {
     sync();
 }
 
-// Every kernel is vector-only: dav-c220 launches TWO AIVs per block.
+// Every kernel is vector-only (dav-c220-vec): host launches 2*b AIV blocks explicitly and kernels query GetBlockNum().
 __aicore__ inline int lane() { return GetBlockIdx(); }
-__aicore__ inline int lanes(int blocks) { return 2 * blocks; }
+__aicore__ inline int lanes(int blocks) { (void)blocks; return GetBlockNum(); }
 __aicore__ inline float hi(float a, float b) { return a > b ? a : b; }
 __aicore__ inline float ab(float a) { return a < 0 ? -a : a; }
 __aicore__ inline float bits(uint32_t u) { union { uint32_t u; float f; } x; x.u=u; return x.f; }
@@ -395,32 +395,32 @@ template<int RATIO> __global__ __aicore__ void sparse_kernel(GM_ADDR qp, GM_ADDR
 // Fixed exported leaves: host never decides a math path from run-time data.
 #define P (uint8_t*)
 extern "C" void pa_compress_prefix(void* st,void* v,void* s,void* cv,void* cs,void* p,void* o,void* m,void* n,int t,int d,int b) {
-    if((t+1)/2>=2*b*8) compress_tile_kernel<8,true><<<b,nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,P n,t,d,b);
-    else compress_kernel<true><<<b,nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,P n,t,d,b);
+    if((t+1)/2>=2*b*8) compress_tile_kernel<8,true><<<(2*b),nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,P n,t,d,b);
+    else compress_kernel<true><<<(2*b),nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,P n,t,d,b);
 }
 extern "C" void pa_carry_prefix(void* st,void* v,void* s,void* cv,void* cs,void* p,void* n,int t,int d,int b) {
-    carry_kernel<true><<<b,nullptr,st>>>(P v,P s,P cv,P cs,P p,P n,t,d,b);
+    carry_kernel<true><<<(2*b),nullptr,st>>>(P v,P s,P cv,P cs,P p,P n,t,d,b);
 }
 
 extern "C" void pa_compress(void* st,void* v,void* s,void* cv,void* cs,void* p,void* o,void* m,int t,int d,int b) {
-    if((t+1)/2>=2*b*8) compress_tile_kernel<8><<<b,nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,nullptr,t,d,b);
-    else compress_kernel<><<<b,nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,nullptr,t,d,b);
+    if((t+1)/2>=2*b*8) compress_tile_kernel<8><<<(2*b),nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,nullptr,t,d,b);
+    else compress_kernel<><<<(2*b),nullptr,st>>>(P v,P s,P cv,P cs,P p,P o,P m,nullptr,t,d,b);
 }
 extern "C" void pa_carry(void* st,void* v,void* s,void* cv,void* cs,void* p,int t,int d,int b) {
-    carry_kernel<><<<b,nullptr,st>>>(P v,P s,P cv,P cs,P p,nullptr,t,d,b);
+    carry_kernel<><<<(2*b),nullptr,st>>>(P v,P s,P cv,P cs,P p,nullptr,t,d,b);
 }
-#define QDQ(NAME,MODE,TILE) extern "C" void NAME(void* st,void* x,void* y,int n,int b) { qdq_kernel<MODE,TILE><<<b,nullptr,st>>>(P x,P y,n,b); }
+#define QDQ(NAME,MODE,TILE) extern "C" void NAME(void* st,void* x,void* y,int n,int b) { qdq_kernel<MODE,TILE><<<(2*b),nullptr,st>>>(P x,P y,n,b); }
 QDQ(pa_fp8,0,32) QDQ(pa_fp4e4,1,32) QDQ(pa_fp4pow2,2,32)
 
-#define ROPE(NAME,SIGN) extern "C" void NAME(void* st,void* x,void* f,void* y,int t,int h,int d,int r,int b) { rope_kernel<SIGN><<<b,nullptr,st>>>(P x,P f,P y,t,h,d,r,b); }
+#define ROPE(NAME,SIGN) extern "C" void NAME(void* st,void* x,void* f,void* y,int t,int h,int d,int r,int b) { rope_kernel<SIGN><<<(2*b),nullptr,st>>>(P x,P f,P y,t,h,d,r,b); }
 ROPE(pa_rope,1) ROPE(pa_unrope,-1)
-#define SCORE(NAME,CAND) extern "C" void NAME(void* st,void* q,void* w,void* k,void* p,void* n,void* i,void* o,int t,int h,int g,int c,int r,int q0,int k0,int qt,int kt,float s,int b) { score_kernel<CAND><<<b,nullptr,st>>>(P q,P w,P k,P p,P n,P i,P o,t,h,g,c,r,q0,k0,qt,kt,s,b); }
+#define SCORE(NAME,CAND) extern "C" void NAME(void* st,void* q,void* w,void* k,void* p,void* n,void* i,void* o,int t,int h,int g,int c,int r,int q0,int k0,int qt,int kt,float s,int b) { score_kernel<CAND><<<(2*b),nullptr,st>>>(P q,P w,P k,P p,P n,P i,P o,t,h,g,c,r,q0,k0,qt,kt,s,b); }
 SCORE(pa_score,false)
-extern "C" void pa_init(void* st,void* s,void* i,int n,int b) { init_kernel<<<b,nullptr,st>>>(P s,P i,n,b); }
-#define MERGE(NAME,CAND) extern "C" void NAME(void* st,void* s,void* c,void* v,void* i,int t,int nc,int q0,int k0,int qt,int kt,int k,int b) { merge_kernel<CAND><<<b,nullptr,st>>>(P s,P c,P v,P i,t,nc,q0,k0,qt,kt,k,b); }
+extern "C" void pa_init(void* st,void* s,void* i,int n,int b) { init_kernel<<<(2*b),nullptr,st>>>(P s,P i,n,b); }
+#define MERGE(NAME,CAND) extern "C" void NAME(void* st,void* s,void* c,void* v,void* i,int t,int nc,int q0,int k0,int qt,int kt,int k,int b) { merge_kernel<CAND><<<(2*b),nullptr,st>>>(P s,P c,P v,P i,t,nc,q0,k0,qt,kt,k,b); }
 MERGE(pa_merge,false) MERGE(pa_merge_candidates,true)
-extern "C" void pa_finish(void* st,void* s,void* i,void* o,int t,int q0,int qt,int k,int b) { finish_kernel<<<b,nullptr,st>>>(P s,P i,P o,t,q0,qt,k,b); }
-#define SPARSE(NAME,R) extern "C" void NAME(void* st,void* q,void* l,void* g,void* i,void* p,void* m,void* s,void* o,int t,int h,int d,int nl,int ng,int k,int w,float scale,int b) { sparse_kernel<R><<<b,nullptr,st>>>(P q,P l,P g,P i,P p,P m,P s,P o,t,h,d,nl,ng,k,w,scale,b); }
+extern "C" void pa_finish(void* st,void* s,void* i,void* o,int t,int q0,int qt,int k,int b) { finish_kernel<<<(2*b),nullptr,st>>>(P s,P i,P o,t,q0,qt,k,b); }
+#define SPARSE(NAME,R) extern "C" void NAME(void* st,void* q,void* l,void* g,void* i,void* p,void* m,void* s,void* o,int t,int h,int d,int nl,int ng,int k,int w,float scale,int b) { sparse_kernel<R><<<(2*b),nullptr,st>>>(P q,P l,P g,P i,P p,P m,P s,P o,t,h,d,nl,ng,k,w,scale,b); }
 SPARSE(pa_swa,0) SPARSE(pa_sparse1,1) SPARSE(pa_sparse2,2)
 
 template<int TILE> __global__ __aicore__ void paged_read_kernel(
@@ -466,9 +466,9 @@ template<int TILE> __global__ __aicore__ void paged_read_kernel(
 }
 extern "C" void paged_read(void* stream,void* data,void* table,void* slot,
     void* count,void* out,int n,int d,int r,int m,int b) {
-    if(n>=2*b*16) paged_read_kernel<16><<<b,nullptr,stream>>>((uint8_t*)data,(uint8_t*)table,
+    if(n>=2*b*16) paged_read_kernel<16><<<(2*b),nullptr,stream>>>((uint8_t*)data,(uint8_t*)table,
         (uint8_t*)slot,(uint8_t*)count,(uint8_t*)out,n,d,r,m,b);
-    else paged_read_kernel<1><<<b,nullptr,stream>>>((uint8_t*)data,(uint8_t*)table,
+    else paged_read_kernel<1><<<(2*b),nullptr,stream>>>((uint8_t*)data,(uint8_t*)table,
         (uint8_t*)slot,(uint8_t*)count,(uint8_t*)out,n,d,r,m,b);
 }
 
@@ -503,8 +503,8 @@ template<int TILE> __global__ __aicore__ void paged_write_kernel(
 }
 extern "C" void pa_paged_write(void* st,void* d,void* t,void* s,void* m,void* v,
     int n,int dim,int r,int pages,int b) {
-    if(n>=2*b*16) paged_write_kernel<16><<<b,nullptr,st>>>(P d,P t,P s,P m,P v,n,dim,r,pages,b);
-    else paged_write_kernel<1><<<b,nullptr,st>>>(P d,P t,P s,P m,P v,n,dim,r,pages,b);
+    if(n>=2*b*16) paged_write_kernel<16><<<(2*b),nullptr,st>>>(P d,P t,P s,P m,P v,n,dim,r,pages,b);
+    else paged_write_kernel<1><<<(2*b),nullptr,st>>>(P d,P t,P s,P m,P v,n,dim,r,pages,b);
 }
 
 // Pack reads the old ring BEFORE publish. Publish emits only unique last rows.
@@ -544,9 +544,9 @@ template<bool PUBLISH, bool PREFIX=false> __global__ __aicore__ void window_kern
         }
     }
 }
-#define WINDOW(NAME,PUB) extern "C" void NAME(void* st,void* r,void* s,void* p,void* n,void* v,void* o,int t,int d,int pad,int ring,int hist,int b) { window_kernel<PUB><<<b,nullptr,st>>>(P r,P s,P p,P n,P v,P o,t,d,pad,ring,hist,b); }
+#define WINDOW(NAME,PUB) extern "C" void NAME(void* st,void* r,void* s,void* p,void* n,void* v,void* o,int t,int d,int pad,int ring,int hist,int b) { window_kernel<PUB><<<(2*b),nullptr,st>>>(P r,P s,P p,P n,P v,P o,t,d,pad,ring,hist,b); }
 WINDOW(pa_window_pack,false) WINDOW(pa_window_publish,true)
-extern "C" void pa_window_publish_prefix(void* st,void* r,void* s,void* p,void* n,void* v,void* o,int t,int d,int pad,int ring,int hist,int b) { window_kernel<true,true><<<b,nullptr,st>>>(P r,P s,P p,P n,P v,P o,t,d,pad,ring,hist,b); }
+extern "C" void pa_window_publish_prefix(void* st,void* r,void* s,void* p,void* n,void* v,void* o,int t,int d,int pad,int ring,int hist,int b) { window_kernel<true,true><<<(2*b),nullptr,st>>>(P r,P s,P p,P n,P v,P o,t,d,pad,ring,hist,b); }
 
 template<bool PUBLISH> __global__ __aicore__ void slot_carry_kernel(
     GM_ADDR vp,GM_ADDR wp,GM_ADDR sp,GM_ADDR cp,GM_ADDR dp,int D,int B) {
@@ -568,7 +568,7 @@ template<bool PUBLISH> __global__ __aicore__ void slot_carry_kernel(
         sync();
     }
 }
-#define SLOT_CARRY(NAME,PUB) extern "C" void NAME(void* st,void* v,void* w,void* s,void* c,void* d,int dim,int b) { slot_carry_kernel<PUB><<<b,nullptr,st>>>(P v,P w,P s,P c,P d,dim,b); }
+#define SLOT_CARRY(NAME,PUB) extern "C" void NAME(void* st,void* v,void* w,void* s,void* c,void* d,int dim,int b) { slot_carry_kernel<PUB><<<(2*b),nullptr,st>>>(P v,P w,P s,P c,P d,dim,b); }
 SLOT_CARRY(pa_carry_gather,false) SLOT_CARRY(pa_carry_publish,true)
 
 // Lane zero owns metadata; position writers own disjoint 128-byte lines.
@@ -594,12 +594,12 @@ template<bool CED, bool PREFIX=false> __global__ __aicore__ void positions_kerne
     // Publish position lines and lane-zero metadata through the scalar cache.
     cache(pp);
 }
-#define POSITIONS(NAME,CED) extern "C" void NAME(void* st,void* c,void* n,void* p,void* s,void* m,void* r,int t,int ratio,int hist,int b) { positions_kernel<CED><<<b,nullptr,st>>>(P c,P n,P p,P s,P m,P r,nullptr,t,ratio,hist,b); }
+#define POSITIONS(NAME,CED) extern "C" void NAME(void* st,void* c,void* n,void* p,void* s,void* m,void* r,int t,int ratio,int hist,int b) { positions_kernel<CED><<<(2*b),nullptr,st>>>(P c,P n,P p,P s,P m,P r,nullptr,t,ratio,hist,b); }
 POSITIONS(pa_positions_start,false) POSITIONS(pa_positions_end,true)
 // Prefix-padded encoder: fixed storage, device valid count excludes padding.
 extern "C" void pa_positions_prefix(void* st,void* c,void* n,void* p,void* s,
     void* m,void* r,void* v,int t,int ratio,int hist,int b) {
-    positions_kernel<false,true><<<b,nullptr,st>>>(P c,P n,P p,P s,P m,P r,P v,t,ratio,hist,b);
+    positions_kernel<false,true><<<(2*b),nullptr,st>>>(P c,P n,P p,P s,P m,P r,P v,t,ratio,hist,b);
 }
 template<int TILE> __global__ __aicore__ void freqs_kernel(
     GM_ADDR fp,GM_ADDR pp,GM_ADDR op,int T,int D,int B) {
@@ -629,8 +629,8 @@ template<int TILE> __global__ __aicore__ void freqs_kernel(
 }
 extern "C" void pa_freqs(void* st,void* f,void* p,void* o,int t,int d,int b) {
     // Static geometry selects one kernel; device positions remain dynamic.
-    if(t>=2*b*16) freqs_kernel<16><<<b,nullptr,st>>>(P f,P p,P o,t,d,b);
-    else freqs_kernel<1><<<b,nullptr,st>>>(P f,P p,P o,t,d,b);
+    if(t>=2*b*16) freqs_kernel<16><<<(2*b),nullptr,st>>>(P f,P p,P o,t,d,b);
+    else freqs_kernel<1><<<(2*b),nullptr,st>>>(P f,P p,P o,t,d,b);
 }
 
 // CED: TP row-score SUM occurs before this block-max / top-2047 heap.
@@ -682,10 +682,10 @@ extern "C" __global__ __aicore__ void block_finish_kernel(
     }
 }
 extern "C" void pa_block_merge(void* st,void* s,void* p,void* v,void* i,int t,int r,int q0,int k0,int qt,int kt,int b) {
-    block_merge_kernel<<<b,nullptr,st>>>(P s,P p,P v,P i,t,r,q0,k0,qt,kt,b);
+    block_merge_kernel<<<(2*b),nullptr,st>>>(P s,P p,P v,P i,t,r,q0,k0,qt,kt,b);
 }
 extern "C" void pa_block_finish(void* st,void* s,void* i,void* p,void* n,void* o,int t,int g,int r,int q0,int qt,int b) {
-    block_finish_kernel<<<b,nullptr,st>>>(P s,P i,P p,P n,P o,t,g,r,q0,qt,b);
+    block_finish_kernel<<<(2*b),nullptr,st>>>(P s,P i,P p,P n,P o,t,g,r,q0,qt,b);
 }
 
 // Fused FA statistics have physical [H,T,8] layout despite [T,H,8] shape.
@@ -726,7 +726,7 @@ extern "C" __global__ __aicore__ void swa_correct_kernel(
 }
 extern "C" void pa_swa_correct(void* st,void* o,void* x,void* d,void* p,void* m,
     int t,int h,int dim,int w,int b) {
-    swa_correct_kernel<<<b,nullptr,st>>>((uint8_t*)o,(uint8_t*)x,(uint8_t*)d,
+    swa_correct_kernel<<<(2*b),nullptr,st>>>((uint8_t*)o,(uint8_t*)x,(uint8_t*)d,
         (uint8_t*)p,(uint8_t*)m,t,h,dim,w,b);
 }
 
@@ -814,10 +814,10 @@ extern "C" __global__ __aicore__ void score_reduce_row_kernel(
 extern "C" void pa_score_reduce(void* st,void* d,void* w,void* p,void* v,void* o,
     int t,int h,int g,int r,int q0,int k0,int qt,int kt,float scale,int b) {
     if(h==4 && kt<=8192)
-        score_reduce_row_kernel<<<b,nullptr,st>>>((uint8_t*)d,(uint8_t*)w,(uint8_t*)p,
+        score_reduce_row_kernel<<<(2*b),nullptr,st>>>((uint8_t*)d,(uint8_t*)w,(uint8_t*)p,
             (uint8_t*)v,(uint8_t*)o,t,g,r,q0,k0,qt,kt,scale,b);
     else
-    score_reduce_kernel<<<b,nullptr,st>>>((uint8_t*)d,(uint8_t*)w,(uint8_t*)p,
+    score_reduce_kernel<<<(2*b),nullptr,st>>>((uint8_t*)d,(uint8_t*)w,(uint8_t*)p,
         (uint8_t*)v,(uint8_t*)o,t,h,g,r,q0,k0,qt,kt,scale,b);
 }
 
@@ -918,7 +918,7 @@ extern "C" __global__ __aicore__ void joint_pack_kernel(
 }
 extern "C" void joint_pack(void* st,void* l,void* g,void* i,void* p,void* m,void* k,void* j,void* c,
  int t,int ln,int gn,int d,int kn,int w,int r,int b) {
- joint_pack_kernel<<<b,nullptr,st>>>((uint8_t*)l,(uint8_t*)g,(uint8_t*)i,(uint8_t*)p,(uint8_t*)m,
+ joint_pack_kernel<<<(2*b),nullptr,st>>>((uint8_t*)l,(uint8_t*)g,(uint8_t*)i,(uint8_t*)p,(uint8_t*)m,
  (uint8_t*)k,(uint8_t*)j,(uint8_t*)c,t,ln,gn,d,kn,w,r,b);
 }
 
@@ -948,7 +948,7 @@ extern "C" __global__ __aicore__ void sorted_finish_kernel(GM_ADDR sp,GM_ADDR ip
 }
 
 extern "C" void sorted_finish(void* st,void* s,void* i,void* o,int t,int q0,int qt,int kt,int k,int b) {
- sorted_finish_kernel<<<b,nullptr,st>>>((uint8_t*)s,(uint8_t*)i,(uint8_t*)o,t,q0,qt,kt,k,b);
+ sorted_finish_kernel<<<(2*b),nullptr,st>>>((uint8_t*)s,(uint8_t*)i,(uint8_t*)o,t,q0,qt,kt,k,b);
 }
 
 // FP8 block32 round-trip: scalar scale per block, vector RNE per element.
@@ -990,7 +990,7 @@ __global__ __aicore__ void fp8_vector_kernel(GM_ADDR xp,GM_ADDR yp,int N,int B) 
         DataCopy(gy[off],bf,n);fence<HardEvent::MTE3_MTE2>();
     }
 }
-extern "C" void pa_fp8_batch(void* st,void* x,void* y,int n,int b){fp8_vector_kernel<<<b,nullptr,st>>>((uint8_t*)x,(uint8_t*)y,n,b);}
+extern "C" void pa_fp8_batch(void* st,void* x,void* y,int n,int b){fp8_vector_kernel<<<(2*b),nullptr,st>>>((uint8_t*)x,(uint8_t*)y,n,b);}
 
 // Eight independent candidates; identical per-dot ReduceSum and head order.
 __global__ __aicore__ void score_candidates8_kernel(GM_ADDR qp, GM_ADDR wp,
@@ -1045,7 +1045,7 @@ __global__ __aicore__ void score_candidates8_kernel(GM_ADDR qp, GM_ADDR wp,
 }
 extern "C" void pa_score_candidates(void* st,void* q,void* w,void* k,void* p,void* n,void* i,void* o,
  int t,int h,int g,int c,int r,int q0,int k0,int qt,int kt,float scale,int b) {
- score_candidates8_kernel<<<b,nullptr,st>>>((GM_ADDR)q,(GM_ADDR)w,(GM_ADDR)k,(GM_ADDR)p,(GM_ADDR)n,(GM_ADDR)i,(GM_ADDR)o,t,h,g,c,r,q0,k0,qt,kt,scale,b);
+ score_candidates8_kernel<<<(2*b),nullptr,st>>>((GM_ADDR)q,(GM_ADDR)w,(GM_ADDR)k,(GM_ADDR)p,(GM_ADDR)n,(GM_ADDR)i,(GM_ADDR)o,t,h,g,c,r,q0,k0,qt,kt,scale,b);
 }
 
 // Batch independent rows; preserve scalar factor expression and BF16 rounding.
@@ -1090,7 +1090,7 @@ __global__ __aicore__ void joint_correct_kernel(
  }
 }
 extern "C" void joint_correct(void* st,void* o,void* x,void* d,void* c,void* s,int t,int h,int dim,int n,int b) {
- joint_correct_kernel<<<b,nullptr,st>>>((GM_ADDR)o,(GM_ADDR)x,(GM_ADDR)d,(GM_ADDR)c,(GM_ADDR)s,t,h,dim,n,b);
+ joint_correct_kernel<<<(2*b),nullptr,st>>>((GM_ADDR)o,(GM_ADDR)x,(GM_ADDR)d,(GM_ADDR)c,(GM_ADDR)s,t,h,dim,n,b);
 }
 
 // FP4: exponent-derived half-ULP and RNE implements the E2M1 tie table.
@@ -1134,8 +1134,8 @@ template<int MODE> __global__ __aicore__ void fp4_vector_kernel(GM_ADDR xp,GM_AD
         DataCopy(gy[off],bf,n);fence<HardEvent::MTE3_MTE2>();
     }
 }
-extern "C" void pa_fp4e4_batch(void* st,void* x,void* y,int n,int b){fp4_vector_kernel<1><<<b,nullptr,st>>>((uint8_t*)x,(uint8_t*)y,n,b);}
-extern "C" void pa_fp4pow2_batch(void* st,void* x,void* y,int n,int b){fp4_vector_kernel<2><<<b,nullptr,st>>>((uint8_t*)x,(uint8_t*)y,n,b);}
+extern "C" void pa_fp4e4_batch(void* st,void* x,void* y,int n,int b){fp4_vector_kernel<1><<<(2*b),nullptr,st>>>((uint8_t*)x,(uint8_t*)y,n,b);}
+extern "C" void pa_fp4pow2_batch(void* st,void* x,void* y,int n,int b){fp4_vector_kernel<2><<<(2*b),nullptr,st>>>((uint8_t*)x,(uint8_t*)y,n,b);}
 
 
 // Retain candidate membership in logical-row order; DMA owns output tiles.
@@ -1170,7 +1170,7 @@ __global__ __aicore__ void candidate_mask_kernel(GM_ADDR sp,GM_ADDR cp,GM_ADDR d
 }
 extern "C" void pa_candidate_mask(void* st,void* src,void* ids,void* dst,
  int t,int q0,int qt,int kt,int c,int g,int b){
- candidate_mask_kernel<<<b,nullptr,st>>>((uint8_t*)src,(uint8_t*)ids,(uint8_t*)dst,t,q0,qt,kt,c,g,b);
+ candidate_mask_kernel<<<(2*b),nullptr,st>>>((uint8_t*)src,(uint8_t*)ids,(uint8_t*)dst,t,q0,qt,kt,c,g,b);
 }
 
 // Full-bank block maxima; invalid/newest blocks are excluded before stable sort.
@@ -1193,7 +1193,7 @@ extern "C" __global__ __aicore__ void candidate_max_kernel(
 }
 extern "C" void pa_candidate_max(void* st,void* s,void* p,void* o,
  int t,int r,int q0,int qt,int kt,int nb,int b) {
- candidate_max_kernel<<<b,nullptr,st>>>((uint8_t*)s,(uint8_t*)p,(uint8_t*)o,t,r,q0,qt,kt,nb,b);
+ candidate_max_kernel<<<(2*b),nullptr,st>>>((uint8_t*)s,(uint8_t*)p,(uint8_t*)o,t,r,q0,qt,kt,nb,b);
 }
 extern "C" __global__ __aicore__ void candidate_expand_kernel(
  GM_ADDR sp,GM_ADDR ip,GM_ADDR pp,GM_ADDR np,GM_ADDR op,
@@ -1218,7 +1218,7 @@ extern "C" __global__ __aicore__ void candidate_expand_kernel(
 }
 extern "C" void pa_candidate_expand(void* st,void* s,void* i,void* p,void* n,void* o,
  int t,int g,int r,int q0,int qt,int nb,int b) {
- candidate_expand_kernel<<<b,nullptr,st>>>((uint8_t*)s,(uint8_t*)i,(uint8_t*)p,(uint8_t*)n,(uint8_t*)o,t,g,r,q0,qt,nb,b);
+ candidate_expand_kernel<<<(2*b),nullptr,st>>>((uint8_t*)s,(uint8_t*)i,(uint8_t*)p,(uint8_t*)n,(uint8_t*)o,t,g,r,q0,qt,nb,b);
 }
 
 // Encoder stable TopK: sort in UB and write only 512 IDs, no GM sorted tensors.
@@ -1234,7 +1234,7 @@ extern "C" __global__ __aicore__ void fused_topk_kernel(GM_ADDR xp,GM_ADDR op,in
  CreateVecIndex(idx.ReinterpretCast<int32_t>(),int32_t(0),uint32_t(padded));PipeBarrier<PIPE_V>();
  GlobalTensor<float> gx;gx.SetGlobalBuffer((__gm__ float*)xp);
  GlobalTensor<int64_t> go;go.SetGlobalBuffer((__gm__ int64_t*)op);
- for(int row=GetBlockIdx();row<rows;row+=2*B){
+ for(int row=GetBlockIdx();row<rows;row+=lanes(B)){
   Duplicate(x,-__builtin_inff(),int32_t(padded));PipeBarrier<PIPE_V>();fence<HardEvent::V_MTE2>();
   DataCopy(x,gx[int64_t(row)*cols],cols);fence<HardEvent::MTE2_V>();
   Sort<float,true>(a,x,idx,tmp,int32_t(padded/32));fence<HardEvent::V_S>();
@@ -1251,7 +1251,7 @@ extern "C" __global__ __aicore__ void fused_topk_kernel(GM_ADDR xp,GM_ADDR op,in
   fence<HardEvent::V_MTE3>();fence<HardEvent::S_MTE3>();DataCopy(go[int64_t(row)*512],out,512);fence<HardEvent::MTE3_MTE2>();
  }
 }
-extern "C" void fused_topk(void* st,void* x,void* o,int rows,int cols,int b){fused_topk_kernel<<<b,nullptr,st>>>((uint8_t*)x,(uint8_t*)o,rows,cols,b);}
+extern "C" void fused_topk(void* st,void* x,void* o,int rows,int cols,int b){fused_topk_kernel<<<(2*b),nullptr,st>>>((uint8_t*)x,(uint8_t*)o,rows,cols,b);}
 
 extern "C" __global__ __aicore__ void compact_reduce_kernel(
     GM_ADDR dp, GM_ADDR wp, GM_ADDR pp, GM_ADDR np, GM_ADDR op,
@@ -1300,5 +1300,5 @@ extern "C" __global__ __aicore__ void compact_reduce_kernel(
 
 extern "C" void compact_reduce(void* st,void* d,void* w,void* p,void* v,void* o,
  int t,int h,int g,int r,int q0,int k0,int qt,int kt,int outkt,float scale,int b) {
- compact_reduce_kernel<<<b,nullptr,st>>>((uint8_t*)d,(uint8_t*)w,(uint8_t*)p,(uint8_t*)v,(uint8_t*)o,t,h,g,r,q0,k0,qt,kt,outkt,scale,b);
+ compact_reduce_kernel<<<(2*b),nullptr,st>>>((uint8_t*)d,(uint8_t*)w,(uint8_t*)p,(uint8_t*)v,(uint8_t*)o,t,h,g,r,q0,k0,qt,kt,outkt,scale,b);
 }

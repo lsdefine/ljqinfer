@@ -7343,3 +7343,53 @@ config: set SLOTS=8 (max B=8, DECODE_BATCHES=(1,2,4,8)) for decode TPS floor
 ```text
 decode: raise hot KV pool to 1.50M (3<<19) for SLOTS=8
 ```
+
+---
+
+```text
+compat(kernels): make attention.cpp explicit 2*b AIV grid + fix build.sh path ARCH
+
+Root cause:
+- ops/decode/build.sh matched basename 'attention.cpp' and compiled ops/kernels/attention.cpp
+  with --cce-aicore-arch=dav-c220-vec instead of dav-c220 MIX, disabling 1:2 implicit AIV
+  grid expansion while lanes(blocks) still returned 2*blocks (and fused_topk_kernel hardcoded
+  row+=2*B), silently leaving half of all output lanes uncomputed on any rebuild (CANN 9.0/9.1).
+
+Fix:
+- ops/kernels/attention.cpp:
+  - lanes(blocks) now queries GetBlockNum() dynamically.
+  - fused_topk_kernel uses lanes(B) instead of hardcoded 2*B.
+  - All 41 kernel launches (39 st + 2 stream) launch <<<(2*b)>>> explicitly under dav-c220-vec.
+- ops/decode/build.sh:
+  - Resolve ARCH by directory+basename (eliminating ops/decode vs ops/kernels collisions).
+  - Add --kernels and --all targets for full 14+3 .so + tiling rebuild.
+- scripts/test_attention_grid.py:
+  - Fast (<3s, <10MB HBM) NPU grid completeness regression test (pa_init, pa_fp8_batch,
+    pa_freqs, fused_topk).
+
+Verification (A23 Ascend 910B3 NPU 0, bit-exact raw int16/fp32/int64 diff vs Sep-28 binary):
+- Unpatched rebuild (CANN 9.0.1): CORRUPT ~50% on all 5 outputs
+  (s1: 1920/4096, i1: 1536/4096, y2: 65792/131072, out3: 49152/131072, o4: 30720/65536).
+- Patched build (CANN 9.0.1): 0 bits diff (BIT-EXACT), pa_fp8_batch 46.16->41.95us (-9.1%),
+  fused_topk 40.29->37.61us (-6.7%).
+- Patched build (CANN 9.1.0): 0 bits diff (BIT-EXACT), pa_fp8_batch 46.16->39.74us (-13.9%),
+  fused_topk 40.29->32.42us (-19.5%).
+- CANN 9.1.0 full build check: all 14 decode .so + 64 tiling bins + libattention/libdq/libhc
+  compile cleanly with 0 errors.
+```
+
+---
+
+```text
+build: include source_cube tiling in --all and drop /data hardcode in qlaunch
+
+- ops/decode/build.sh: add --source-cube-tiling and invoke it in default/--all
+  so a fresh clone builds all 14 decode .so + 3 kernel .so + all 66 tiling .bin
+  files in one command on both CANN 9.0.1 and CANN 9.1.0.
+- ops/qlaunch.py: default build_directory to None (Torch extension cache) when
+  LJQ_QLAUNCH_BUILD is unset instead of hardcoded /data/custom_ops/qbuild.
+
+Verified clean from-scratch bash ops/decode/build.sh --all inside CANN 9.1.0
+container (14 decode .so, 3 kernel .so, 66 tiling .bin) and ops/qlaunch.py
+load with LJQ_QLAUNCH_BUILD unset.
+```

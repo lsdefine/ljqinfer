@@ -7393,3 +7393,37 @@ Verified clean from-scratch bash ops/decode/build.sh --all inside CANN 9.1.0
 container (14 decode .so, 3 kernel .so, 66 tiling .bin) and ops/qlaunch.py
 load with LJQ_QLAUNCH_BUILD unset.
 ```
+
+---
+
+```text
+Add 910B4-1 adaptive INT4 FRACTAL_NZ routed GMM path
+
+Ascend 910B4-1 (CANN 9.0–9.2) fails with AICore 507015 on HP-packed INT4
+W4A8 grouped matmul (routing flag 1026), while standard INT4 FRACTAL_NZ
+(ACL_FORMAT_FRACTAL_NZ, flag 29) runs natively at full speed.
+
+- Add routed_gmm_mode() (auto: 910B4->nz, 910B3->hp; override via
+  LJQINFER_ROUTED_GMM=auto|hp|nz) and pure-AIV in-place hp_to_nz()
+  using arithmetic unpack + permute(0,3,1,2,4) (bitwise-identical to
+  ACL_FORMAT_FRACTAL_NZ, zero extra HBM, reuses existing HP cache).
+- Support both HP int32 and NZ int8 routed weights across snapshot loader,
+  checkpoint_weights, decode W4A8GroupedMatmul, and prefill grouped_int4.
+- Add scripts/test_routed_nz.py (verified on Ascend910B3: W13/W2 x
+  Decode/Prefill x M=48/384, hp_vs_nz cosine 1.0000000).
+```
+
+---
+
+```text
+fix(decode): pad to the next captured graph instead of splitting live rows
+
+Keep one OP_STEP together through verify/draft and reuse inactive-slot
+sentinels for all uncaptured widths. Update stale batch limit text.
+
+Atlas A2-3 TP8, 64K hit + 64, temp=1, 192 new: request median model
+ms/step before vs after restart B5 91.05->67.31 B6 105.60->72.50
+B7 115.23->77.79 (B1 34.30->34.38). Not a paired kernel benchmark.
+Live B1..8, queue 16, invalid IDs, cancel, both APIs, 17 unique codes
+plus 36/36 padded B5..7 codes passed. QA 22/26 (two math misses x2).
+```

@@ -446,15 +446,12 @@ class Engine:
         dec, past = self._bound_decode(self.past), self.past
         slots = tuple(row.slot for row in rows)
         if not 1 <= len(rows) <= self.max_batch or len(set(slots)) != len(slots):
-            raise ValueError('one to four distinct live rows required')
+            raise ValueError(f'1..{self.max_batch} distinct live rows required')
         if dec.state != 'idle' or any(s < 0 or s in past.free_slots for s in slots):
             raise RuntimeError('step requires idle decode and live slots')
         starts = [past.pos[s] for s in slots]
         if any(n + Q > self.row_cap for n in starts):
             raise RequestTooLong('Q6 exceeds reserved row capacity')
-        if len(rows) not in dec.plans and not (len(rows) == 3 and 4 in dec.plans):
-            width = max(k for k in dec.plans if k < len(rows))
-            return self.step_rows(rows[:width]) + self.step_rows(rows[width:])
         try:
             for slot, start in zip(slots, starts):
                 past.ensure(slot, start + Q)

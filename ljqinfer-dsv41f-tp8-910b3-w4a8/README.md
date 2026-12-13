@@ -2,8 +2,8 @@
 
 ## 功能
 
-- B1～B4 动态批处理、DSpark Q6 推测解码。
-- 引擎容量配置 1M token，API 长度上限 512K；NPU KV 池 2M token。
+- B1～B8 动态批处理、DSpark Q6 推测解码。
+- 引擎容量配置 1M token，API 长度上限 512K；NPU KV 池 1,572,864 token。
 - 主存前缀缓存 50 GiB，环境变量 `LJQINFER_COLD_BYTES` 可调。
 - 新 prefill 超过 128K 时，等待当前 decode 批次完成后上车。
 - OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`，支持普通和流式输出。
@@ -40,7 +40,13 @@ bash scripts/serve_pd.sh status
 API 端口 `8000`（front 监听 `0.0.0.0`），引擎 RPC `127.0.0.1:62001`；日志位于 `/data/logs/`。
 PD 形态下 `GET /nodes` 返回在线名册与每个 decode 节点的实时空闲槽位，decode 侧通过 `POST /beat` 心跳上报。
 
-## 本轮优化与验证
+## 单机解码修复（44bd3e8）
+
+并发请求动态进出，活跃行数落在 1、2、4、8 档之间时，使用能容纳全部请求的最小图，空行不写回。B5～B7 只回放一次 B8，不再递归拆批。
+
+910B3 TP8 单机，命中 65,536 token 后追加 64，温度 1，最多生成 192 token。跨重启对照，请求级 `model_step_host_ms` 中位数：B5 91.05 → 67.31、B6 105.60 → 72.50、B7 115.23 → 77.79 ms；补位混批 36/36 单号提取正确。未重测 PD 集群。下列早期数据保留原测试口径。
+
+## 历史优化与验证
 
 - Prefill 按算子语义模块化；索引评分与 Top512 使用 CANN LightningIndexer。
 - A2-3 TP8，131,072 tokens / 16×8192 chunk：2轮预热、4轮稳态中位 **15.053秒 / 8,707 tok/s**；八卡零分配重试。不含 CED、decode、TTFT。
@@ -48,7 +54,7 @@ PD 形态下 `GET /nodes` 返回在线名册与每个 decode 节点的实时空�
 - 5分钟服务观察59次主动请求全部成功；16项索引边界回归、6项完整生成语义用例通过。此结论不等于与旧实现logits逐位一致。
 - 部署必须使用本机 CANN 9.0.1 + torch/torch_npu 2.10 环境；同步源码同时更新匹配的 AscendC 产物（本轮 `ops/kernels/libhc.so` 已变化）。主机JIT桥接扩展由新源码在本机重建；不拷贝权重/GMM缓存。
 
-## 当前发布（bbf4569）· PD 分离
+## 历史发布（bbf4569）· PD 分离
 
 2026-11-28：在不改动单机路径的前提下补齐 P/D 解耦，源提交 `bbf4569`。
 
@@ -98,6 +104,6 @@ A2-2 的冷缓存改动已纳入来源提交 `1f05dd3`：缓存核心与 Torch �
 
 ## 来源
 
-源提交 `bbf4569`（PD 分离与注册式总控）；归档默认 key 调整为 `devkey`。
-速度见[主 README](../README.md)（历史实测口径未变），536 条开发提交消息见 [GIT_HISTORY.md](GIT_HISTORY.md)。
+单机引擎更新至 `44bd3e8`，保留归档仓统一的 CPU 冷缓存组件和示例 `devkey`；部署前请更换。
+速度见[主 README](../README.md)（历史实测口径未变），578 条开发提交消息见 [GIT_HISTORY.md](GIT_HISTORY.md)。
 归档不含 `.git`、模型权重、`.so` 与运行日志；`config/cluster.json` 与部分自检脚本保留了开发内网地址作为配置范例，部署时按实际改写。

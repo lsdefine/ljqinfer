@@ -141,7 +141,7 @@ The agent jointly tunes memory offloading, multi-level caching, quantization, an
 | [DeepSeek-V4.1-Flash · A100](ljqinfer-dsv41f-tp8-a100-nvlink-sm80/) | 8×A100 NVLink · EP8/TP8 | FP8 / FP4 · image input | DSpark |
 | [DeepSeek-V4.1-Flash · 910B3](ljqinfer-dsv41f-tp8-910b3-w4a8/) | 8×Ascend 910B3 · TP8 · single node or P/D disaggregated | W4A8 · image input | DSpark · Q6 |
 
-**DeepSeek-V4.1 on Ascend 910B / 910B3:** [Deployment guide](ljqinfer-dsv41f-tp8-910b3-w4a8/README.md) · [Single-node launch](ljqinfer-dsv41f-tp8-910b3-w4a8/scripts/serve.sh) · [P/D cluster launch](ljqinfer-dsv41f-tp8-910b3-w4a8/scripts/serve_pd.sh). Features include B1–B4 dynamic batching, a 512K API context limit, and OpenAI / Anthropic APIs with streaming and non-streaming output. Prefill and decode can also be split across machines: the two sides shake hands out of band over HCCL instead of sharing one torch world, KV hand-off is queued on a dedicated sender thread, and decode nodes report live free slots to the front end.
+**DeepSeek-V4.1 on Ascend 910B / 910B3:** [Deployment guide](ljqinfer-dsv41f-tp8-910b3-w4a8/README.md) · [Single-node launch](ljqinfer-dsv41f-tp8-910b3-w4a8/scripts/serve.sh) · [P/D cluster launch](ljqinfer-dsv41f-tp8-910b3-w4a8/scripts/serve_pd.sh). Features include B1–B8 dynamic batching on a single node, a 512K API context limit, and OpenAI / Anthropic APIs with streaming and non-streaming output. Prefill and decode can also be split across machines: the two sides shake hands out of band over HCCL instead of sharing one torch world, KV hand-off is queued on a dedicated sender thread, and decode nodes report live free slots to the front end.
 
 ## Documentation
 

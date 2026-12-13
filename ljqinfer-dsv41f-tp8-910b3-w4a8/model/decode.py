@@ -26,7 +26,7 @@ def _check(rc, op):
 
 
 class NativeDecode:
-    """One serialized B1..B4 target/draft runtime, borrowing weights/Past/TP ownership.
+    """One serialized target/draft runtime, borrowing weights/Past/TP ownership.
 
     Startup builds every descriptor and tensor. capture() records verify/seed/draft;
     commit is an explicit native transaction after verify, never a capture side
@@ -425,7 +425,7 @@ class NativeDecode:
         self._idle()
         slots = tuple(slots)
         live = len(slots)
-        width = 4 if live == 3 and 3 not in self.plans else live
+        width = min((b for b in self.plans if 0 < live <= b), default=None)
         p = self.plans.get(width)
         if p is None or p.graph is None or p.draft_graph is None:
             raise RuntimeError('batch must have a startup-captured graph group')

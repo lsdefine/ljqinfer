@@ -1,0 +1,7 @@
+#include <mc_runtime.h>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+#include <cstdlib>
+#define OK(e) do{auto z=e;if(z!=mcSuccess){fprintf(stderr,"%s: %s\n",#e,mcGetErrorString(z));exit(1);}}while(0)
+int main(){int cnt;OK(mcGetDeviceCount(&cnt));if(cnt!=16)return 2;for(int pair=0;pair<8;pair++)for(int dir=0;dir<2;dir++){int a=2*pair+dir,b=a^1,can;char p[32],q[32];OK(mcDeviceGetPCIBusId(p,sizeof(p),a));OK(mcDeviceGetPCIBusId(q,sizeof(q),b));if(strcmp(p,q))return 3;OK(mcDeviceCanAccessPeer(&can,b,a));if(!can)return 4;int N=1<<26;std::vector<unsigned char>src(N),dst(N);for(int j=0;j<N;j++)src[j]=(j^(j>>12)^a)&255;void*x,*y;OK(mcSetDevice(a));OK(mcMalloc(&x,N));OK(mcMemcpy(x,src.data(),N,mcMemcpyHostToDevice));OK(mcSetDevice(b));OK(mcDeviceEnablePeerAccess(a,0));OK(mcMalloc(&y,N));mcStream_t t;OK(mcStreamCreate(&t));mcEvent_t e,f;OK(mcEventCreate(&e));OK(mcEventCreate(&f));for(int k=0;k<4;k++)OK(mcMemcpyPeerAsync(y,b,x,a,N,t));OK(mcEventRecord(e,t));for(int k=0;k<32;k++)OK(mcMemcpyPeerAsync(y,b,x,a,N,t));OK(mcEventRecord(f,t));OK(mcEventSynchronize(f));float ms;OK(mcEventElapsedTime(&ms,e,f));OK(mcMemcpy(dst.data(),y,N,mcMemcpyDeviceToHost));if(dst!=src)return 5;printf("PCI=%s src=%d dst=%d bytes=%d repetitions=32 unidirectional_GBps=%.3f verified=all\n",p,a,b,N,N*32.0/(ms*1e6));OK(mcEventDestroy(f));OK(mcEventDestroy(e));OK(mcStreamDestroy(t));OK(mcFree(y));OK(mcDeviceDisablePeerAccess(a));OK(mcSetDevice(a));OK(mcFree(x));}}

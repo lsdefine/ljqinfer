@@ -1,0 +1,347 @@
+{
+  "revision": "4fbbf8c78aeed000add9765003bd842099844006",
+  "index_sha256": "112d49737a0ef33105626ffbc47fbc48cf38f463b51ac28cef4bf21f34a75795",
+  "canonical_bytes": 528014601944,
+  "objects": {
+    "quant_model_weights-00001-of-00081.safetensors": {
+      "size": 4290639248,
+      "oid": "19071ad439b3fdc4b59d62d6a270521d6f2a665d3d2b51f2bf9b35fe2581cc20"
+    },
+    "quant_model_weights-00002-of-00081.safetensors": {
+      "size": 4292493160,
+      "oid": "3ef0b6d3d88f25be8100e6d1a5dead0e7ade2d7febd137176fea55c3ea1df6c6"
+    },
+    "quant_model_weights-00003-of-00081.safetensors": {
+      "size": 4293410544,
+      "oid": "3a312248d5e194a292b23aa8492bb881016784558752f9999209edbbd7032602"
+    },
+    "quant_model_weights-00004-of-00081.safetensors": {
+      "size": 4275227592,
+      "oid": "51b5f2c75a881656250fa9bf67e46720ef6617f07d00bfc29913c659eaa98a8b"
+    },
+    "quant_model_weights-00005-of-00081.safetensors": {
+      "size": 4294043464,
+      "oid": "b41f5490f6969e745eff1419ffdab771a68b9dd41375395e9d0586444a1e675f"
+    },
+    "quant_model_weights-00006-of-00081.safetensors": {
+      "size": 4293242808,
+      "oid": "cd11495444fb0a6be25977e51081621b0a77caac7a65629316a02ddfe387674a"
+    },
+    "quant_model_weights-00007-of-00081.safetensors": {
+      "size": 4262071736,
+      "oid": "fee9035b5dd74acc06228120770e937095dca95d646797842634df17c2b262f1"
+    },
+    "quant_model_weights-00008-of-00081.safetensors": {
+      "size": 4293347656,
+      "oid": "99547cd147fb152eccc8e8baffb9aafb3306f1808aed0e86fca2e8024e84c3ee"
+    },
+    "quant_model_weights-00009-of-00081.safetensors": {
+      "size": 4283478576,
+      "oid": "c8f06f26e4fe2c4d61350a4896ddb24dccd78fe91bc63879261d7e00de795467"
+    },
+    "quant_model_weights-00010-of-00081.safetensors": {
+      "size": 3534253440,
+      "oid": "44daa8346ca09f01ebfd98358ecd49c7c6f9e2cdcd5e42845af43708f2be2e6a"
+    },
+    "quant_model_weights-00011-of-00081.safetensors": {
+      "size": 2766381728,
+      "oid": "bed25e499acdebe9c19a0dc5e05eae5f66e5fe2e8975830a95c2280e284bd392"
+    },
+    "quant_model_weights-00012-of-00081.safetensors": {
+      "size": 4290240584,
+      "oid": "a2521a1c9c8f97c04970d8c4f5cb4ab084a782e4afb8bef9ccb65b24b8c6f54a"
+    },
+    "quant_model_weights-00013-of-00081.safetensors": {
+      "size": 4290661232,
+      "oid": "439de6d0272e136207a32de0c28a3c891d379fb230ac5bce1b206eee35811383"
+    },
+    "quant_model_weights-00014-of-00081.safetensors": {
+      "size": 4291078688,
+      "oid": "643577430fc897236df55af539157ecb41c91b16cccafb18ac64657517d370f3"
+    },
+    "quant_model_weights-00015-of-00081.safetensors": {
+      "size": 4293903768,
+      "oid": "c7dfb3b4e769d935e2ef16694424ca7d0f4fa02406ab36dac435360e0a7f25b0"
+    },
+    "quant_model_weights-00016-of-00081.safetensors": {
+      "size": 4290487888,
+      "oid": "3a78dcce19f442acf045733f8c083aa3fefd8980c391b6641f7ce0bc5dbeaca0"
+    },
+    "quant_model_weights-00017-of-00081.safetensors": {
+      "size": 4293673944,
+      "oid": "1fece82a195024cd393512ab5dfc4b799f6d6c3bcf4f57756efdc685191a9e5f"
+    },
+    "quant_model_weights-00018-of-00081.safetensors": {
+      "size": 4292414424,
+      "oid": "02feff51b331b65f00d19eabc7c4d030e37d6d2c6284d6cdd1dbc1cf66af9c7c"
+    },
+    "quant_model_weights-00019-of-00081.safetensors": {
+      "size": 4289667904,
+      "oid": "124273ef8666ac190acffa807dd0a8c35ceaa6a4687fc13d411117aa8304102b"
+    },
+    "quant_model_weights-00020-of-00081.safetensors": {
+      "size": 4287648616,
+      "oid": "b547ab2fe222cc1cf9b6e5d3c5d24e9a56e763d968f2570c28bb8d1ae657958a"
+    },
+    "quant_model_weights-00021-of-00081.safetensors": {
+      "size": 1803723328,
+      "oid": "3dd9d36b34a7e4925a1ef0a97cc94d0b6e705c70f9d109c4de1c577f2fb4dca9"
+    },
+    "quant_model_weights-00022-of-00081.safetensors": {
+      "size": 4294057280,
+      "oid": "81b44cbab2db0b3866d277d13971386914c25c76db1546002b859c122b30f41a"
+    },
+    "quant_model_weights-00023-of-00081.safetensors": {
+      "size": 4294399424,
+      "oid": "3093b772c052983a4a73af82ae4d9d713767245581599a2513571c7a77b58d46"
+    },
+    "quant_model_weights-00024-of-00081.safetensors": {
+      "size": 4294085224,
+      "oid": "921315fe0a1f61a51701b0bc46584709eec100eb760ca5b0f930084baa6f02ec"
+    },
+    "quant_model_weights-00025-of-00081.safetensors": {
+      "size": 4294438544,
+      "oid": "4141ab8aacd821c3170e413db32fba2061f266e03413ed172abc088dddec0149"
+    },
+    "quant_model_weights-00026-of-00081.safetensors": {
+      "size": 4293412016,
+      "oid": "145467264cb9badd3b885937b296a9b47864dd591979512b2e54947a5a5d3119"
+    },
+    "quant_model_weights-00027-of-00081.safetensors": {
+      "size": 4294061248,
+      "oid": "710242c8b221e13be5c6d36f20506e561943b3b146bf9331b5e4ae25e4e3e48b"
+    },
+    "quant_model_weights-00028-of-00081.safetensors": {
+      "size": 4294438560,
+      "oid": "d9b4153e2b7a99228c6f920c2bd76d3d290ea446becdee24d6c3def9b3c91c1a"
+    },
+    "quant_model_weights-00029-of-00081.safetensors": {
+      "size": 4291446160,
+      "oid": "8bbf3ba39946ad3565e68570494034ad22435303e3473620855c3b11db7fb195"
+    },
+    "quant_model_weights-00030-of-00081.safetensors": {
+      "size": 4288794456,
+      "oid": "5c5e8740979339dc7c8249d61d2c192d43014926d4fe2bd534283c7286e97e61"
+    },
+    "quant_model_weights-00031-of-00081.safetensors": {
+      "size": 1251011360,
+      "oid": "d1a206614c4e12cf32909d8ba12d2a532fc3ddf2f32fda0fece8c52c096ed168"
+    },
+    "quant_model_weights-00032-of-00081.safetensors": {
+      "size": 4291783832,
+      "oid": "5993d218ec8f8a9ecbd7e443992d4f26d9e6837d0b706445886b27da3bc01530"
+    },
+    "quant_model_weights-00033-of-00081.safetensors": {
+      "size": 4294297400,
+      "oid": "d9b5875e036b58deec414573653cc824d0d18b10b5a8dbbdf9b7c34ec17cddc0"
+    },
+    "quant_model_weights-00034-of-00081.safetensors": {
+      "size": 4293651216,
+      "oid": "d626061dc726f04ecf5915f30949e853d39ed83f9b7a2e7f0fe3c4c28330ccf9"
+    },
+    "quant_model_weights-00035-of-00081.safetensors": {
+      "size": 4294099528,
+      "oid": "bcec3de3bb850b70435c9496636336f18950d15083b687cb4a7a688dee8d63c6"
+    },
+    "quant_model_weights-00036-of-00081.safetensors": {
+      "size": 4293312304,
+      "oid": "c30ffedef1349542cee2792a718890b5ccf26c9b68430265add13adf51b38c5a"
+    },
+    "quant_model_weights-00037-of-00081.safetensors": {
+      "size": 4292971552,
+      "oid": "d747c22a411d7dad62dca25351d616bfec2b0f817c41b3efa60e03f224513e77"
+    },
+    "quant_model_weights-00038-of-00081.safetensors": {
+      "size": 4294459440,
+      "oid": "edc7dbff375c47d89aa2a2e30a8d57e1e04106060e7eccc260d67a7b37032a6f"
+    },
+    "quant_model_weights-00039-of-00081.safetensors": {
+      "size": 4293561176,
+      "oid": "817f41277e53de1e7d582d974cc6befc533c8501eb3d1828d52c16e1c4bd0921"
+    },
+    "quant_model_weights-00040-of-00081.safetensors": {
+      "size": 4279535080,
+      "oid": "7958b3a8dd3a42f1bf1b4c68750d7a182c2e10614ed9e2c1211c70c77f5eef5d"
+    },
+    "quant_model_weights-00041-of-00081.safetensors": {
+      "size": 684246552,
+      "oid": "0a15af500c6a273c09c5048f22fe7aa3594f3da53a967bffa1f5f646b96f2e35"
+    },
+    "quant_model_weights-00042-of-00081.safetensors": {
+      "size": 4294745288,
+      "oid": "05e914e81f118ac91b255a91ec8e89c52acee640aadb775aa8469c1bb36822ce"
+    },
+    "quant_model_weights-00043-of-00081.safetensors": {
+      "size": 4290364264,
+      "oid": "74e043717f925c6ebfa3db64b48956d2866c55f3ef1cdc93176f0cdcd2914e82"
+    },
+    "quant_model_weights-00044-of-00081.safetensors": {
+      "size": 4294470664,
+      "oid": "0ace57b9dd1754f7e63b3aebcd6c26a9a369fbabbb4b46aa127d0f3e490f5221"
+    },
+    "quant_model_weights-00045-of-00081.safetensors": {
+      "size": 4290058504,
+      "oid": "f9dc45e635e0615c1603abdb9d85e599e3c69181c931c0ccf0dc252f4748a03e"
+    },
+    "quant_model_weights-00046-of-00081.safetensors": {
+      "size": 4290145232,
+      "oid": "d2a88025a18c0989914c690538e944ec10767a1dbb97a9bf44f4c08a17610a18"
+    },
+    "quant_model_weights-00047-of-00081.safetensors": {
+      "size": 4292359416,
+      "oid": "b8ea1b3bcc180d5e00fba9a62a36bd5f8f5a4e9154fdab98dfbbbe55f2f2656a"
+    },
+    "quant_model_weights-00048-of-00081.safetensors": {
+      "size": 4292589128,
+      "oid": "b149d3f5a648b4004a967be2ae779956d2501be17573db59617f557fd27a7445"
+    },
+    "quant_model_weights-00049-of-00081.safetensors": {
+      "size": 4292544928,
+      "oid": "2074e501f2baa3acf7e6bc4bf6d3d4e81eecaa5d9db11636cbf344b7553cc775"
+    },
+    "quant_model_weights-00050-of-00081.safetensors": {
+      "size": 4271781304,
+      "oid": "d45b01e39d0f5a1bf81d44dfb5f375c4806114f0d3e266f8a44ed8d102cd1601"
+    },
+    "quant_model_weights-00051-of-00081.safetensors": {
+      "size": 1805905560,
+      "oid": "04af7b0ca4b109a0008ed8815e4b438a7817f10ec74a99256c15dbb2adfbac40"
+    },
+    "quant_model_weights-00052-of-00081.safetensors": {
+      "size": 4290702784,
+      "oid": "d04f7edce42fdd608f5eb0b89c80774a6166bab31e4965e2a782505f1b4f9a95"
+    },
+    "quant_model_weights-00053-of-00081.safetensors": {
+      "size": 4291625112,
+      "oid": "edbb18c923a79ae5161f83a940850fa18e1409b3a2da66408df93e0a7235b3f8"
+    },
+    "quant_model_weights-00054-of-00081.safetensors": {
+      "size": 4293999816,
+      "oid": "3e16cbda60985ffc273180f1855ea8b0f42a5aedd6bb3ef488687f287610bffc"
+    },
+    "quant_model_weights-00055-of-00081.safetensors": {
+      "size": 4292629320,
+      "oid": "09d0f29155dee4819ab1b78fa1af6b7ba46191d2f62c3a44192ab9d380e51449"
+    },
+    "quant_model_weights-00056-of-00081.safetensors": {
+      "size": 4292696000,
+      "oid": "6341c766e022839c74c8375a121b8b17201ae413a90ac195befba9d34b4cce92"
+    },
+    "quant_model_weights-00057-of-00081.safetensors": {
+      "size": 4289446752,
+      "oid": "35947e5f998d7c45f51e93b90ba87b6e81a67d59ce355fe594c542d6976ad5ea"
+    },
+    "quant_model_weights-00058-of-00081.safetensors": {
+      "size": 4294178976,
+      "oid": "6d33f8e2066880cfc7c1c15ef590567bdf7bcdfbaeca2a6d4b6bad0b615e91cb"
+    },
+    "quant_model_weights-00059-of-00081.safetensors": {
+      "size": 4294269752,
+      "oid": "7302e92ae0de46dd33303e35d99018104ae796fe26e30f0332e7698b1ac2b9f0"
+    },
+    "quant_model_weights-00060-of-00081.safetensors": {
+      "size": 4273497840,
+      "oid": "4a468e2e5276edb7fec61a9bfb85028e282b13f76a1f5a91f8a8e3839aace773"
+    },
+    "quant_model_weights-00061-of-00081.safetensors": {
+      "size": 1983469904,
+      "oid": "fc5fefadde044cbb053afe44c399eac10a726c5802f5ef988e87c0f51bddb1e5"
+    },
+    "quant_model_weights-00062-of-00081.safetensors": {
+      "size": 4294435936,
+      "oid": "b36151a03910500dc9090b565c6f540bfb4b5862af8618416e3bf80036d82d81"
+    },
+    "quant_model_weights-00063-of-00081.safetensors": {
+      "size": 4294475144,
+      "oid": "23c3c06bbc9706b2c4c6d690a866d0f992c5e760a661b97a7212890fa745e001"
+    },
+    "quant_model_weights-00064-of-00081.safetensors": {
+      "size": 4294121944,
+      "oid": "a1e2ebd2ce74f27901b9af11c1266330a96dd48ceba7a1318a6e95944a7d55e9"
+    },
+    "quant_model_weights-00065-of-00081.safetensors": {
+      "size": 4294438760,
+      "oid": "277a118326f397be5d516152154bdffd35dfbef1bdb217e026eb45e390f52ada"
+    },
+    "quant_model_weights-00066-of-00081.safetensors": {
+      "size": 4292688080,
+      "oid": "4a19f6cdfcb41fed0958bca0c2b879581e13e982f374ac71c653f6d6971b6176"
+    },
+    "quant_model_weights-00067-of-00081.safetensors": {
+      "size": 4293376984,
+      "oid": "c393e695a9fc1138b9c879d9778bb0b24e5e63b755b74cf50b8812ce175c6223"
+    },
+    "quant_model_weights-00068-of-00081.safetensors": {
+      "size": 4293653952,
+      "oid": "1497e49be4a3a6e0b1bd68df1a2f6e4a6ed5b64720fa09c66837aef0e1e80c06"
+    },
+    "quant_model_weights-00069-of-00081.safetensors": {
+      "size": 4254002080,
+      "oid": "d1e06bdf0f57799e4bfef36664b5025e83673c924301941aa8c5189d855e0491"
+    },
+    "quant_model_weights-00070-of-00081.safetensors": {
+      "size": 4277950392,
+      "oid": "b9abf32b859013b12cd698ddbdf6a5abd84e9779e5d0335a53105ac7a6dd3c7d"
+    },
+    "quant_model_weights-00071-of-00081.safetensors": {
+      "size": 1630537208,
+      "oid": "a41d160d1fb14af81a7b39feaece4a945b4c8afdfa0fd79eb4b656733a12e166"
+    },
+    "quant_model_weights-00072-of-00081.safetensors": {
+      "size": 4294475360,
+      "oid": "6d558abea2949857dea1d68f979031802a880b5004b7de4a1b46a7edf5cbebf5"
+    },
+    "quant_model_weights-00073-of-00081.safetensors": {
+      "size": 4293648504,
+      "oid": "baca25a61cf1cf8d3bc45713f94342e4c0b4ea1c31a37e202e79166f5f7fbda3"
+    },
+    "quant_model_weights-00074-of-00081.safetensors": {
+      "size": 4290878144,
+      "oid": "e0e34b0fb8499736d4e24782a911e942c34bbde964a90d83b3393b7bd6717da0"
+    },
+    "quant_model_weights-00075-of-00081.safetensors": {
+      "size": 4294207248,
+      "oid": "0f09063a69965181c5a3750ffa7eee70293b805ee25711cdfb3f9c5bbb7b6f84"
+    },
+    "quant_model_weights-00076-of-00081.safetensors": {
+      "size": 4294643792,
+      "oid": "a2f109f9239219179cb0bcb99418d75684f36b7bbb3eeb9fb6d79b9b6d02048d"
+    },
+    "quant_model_weights-00077-of-00081.safetensors": {
+      "size": 4292239920,
+      "oid": "93f1e7b2327cca2e5183675dcd4e3865fab1c08b0872efab931bd59827f21c5c"
+    },
+    "quant_model_weights-00078-of-00081.safetensors": {
+      "size": 4295057616,
+      "oid": "3a617c43294a769288f645795cb1843e37ee1284483ee6ea48f61b135fc6e213"
+    },
+    "quant_model_weights-00079-of-00081.safetensors": {
+      "size": 4295197776,
+      "oid": "51ffe1a052d6f566877b5a11f8cd499ce2e0d7f7bc9841815dfcea22f53b7cb0"
+    },
+    "quant_model_weights-00080-of-00081.safetensors": {
+      "size": 4288215648,
+      "oid": "2381bdb24a8383e0d44c2364d8c9e608844968f127abc7428c609cea2d698f0d"
+    },
+    "quant_model_weights-00081-of-00081.safetensors": {
+      "size": 903448288,
+      "oid": "1d339d6f5776ab95b4e8dadc0706ea428ebcc2fff0d6234cd12f394e4d8f1093"
+    },
+    "quant_model_weights-engram-1.safetensors": {
+      "size": 101377628608,
+      "oid": "a13683abe7af81dcfea000ec69a22e796740032ff8191f86433b647a95783a49"
+    },
+    "quant_model_weights-engram-14.safetensors": {
+      "size": 101380404312,
+      "oid": "0a09ea496d69c9608c5553ffe701fb2367f57b052c6daa0b896fc23e6d06857c"
+    },
+    "quant_model_weights-engram-extra-1.safetensors": {
+      "size": 314655056,
+      "oid": "526196f66ed5c2f661daa42f6a011dc04acb87f89afa3e24376a5493aab6dffd"
+    },
+    "quant_model_weights-engram-extra-14.safetensors": {
+      "size": 314655056,
+      "oid": "966d5ac542d642bb00c9de71c49d5d33fac0c256cbe0e1efd24c77cc967459c1"
+    }
+  }
+}

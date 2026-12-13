@@ -1,0 +1,4 @@
+#include <cstdint>
+#include <cstddef>
+using U=uint64_t; struct Row{U mul[4],cols[3][3],weight,scale,n,sz,d,cap;};using Gather=int(*)(U*,int,void*,void*,size_t,int,void*,size_t);
+extern "C" int prepare(const Row *layers,int nl,const U*map,U size,U pad,const U*raw,const int*ns,int b,Gather gather){if(b<1||b>32)return -1;U src[32][9];for(int r=0;r<b;r++){int nh=ns[r];if(nh<0||nh>3)return -1;for(int i=0;i<nh+6;i++){if(raw[9*r+i]>=size)return -2;src[r][i]=map[raw[9*r+i]];}}for(int l=0;l<nl;l++){const Row&t=layers[l];U ids[576];for(int r=0;r<b;r++){int nh=ns[r];for(int i=0;i<6;i++){int pos=nh+i;U x=0,roll[3];for(int s=0;s<4;s++){x^=(pos>=s?src[r][pos-s]:pad)*t.mul[s];if(s)roll[s-1]=x;}for(int j=0;j<3;j++){auto c=t.cols[j];ids[18*r+3*i+j]=roll[c[0]]%c[1]+c[2];}}}if(gather(ids,18*b,(void*)t.weight,(void*)t.scale,t.n,t.sz,(void*)t.d,t.cap)!=18*b)return -3;}return 0;}

@@ -59,7 +59,7 @@ HIGH_EFFORT_BUDGET = 8192    # budget <= this -> high, above -> max
 
 
 class ServiceError(Exception):
-    """Malformed request or failed generation."""
+    """Invalid request, including explicit 4xx rejections from the engine."""
 
 
 @dataclass
@@ -232,13 +232,17 @@ class ServiceLayer:
     @staticmethod
     def _normalise_tools(tools: Any) -> Optional[List[Dict[str, Any]]]:
         """Convert Anthropic/OpenAI declarations to official OpenAI tool shape."""
-        if not tools:
+        if tools is None:
             return None
+        if not isinstance(tools, list):
+            raise ServiceError("'tools' must be an array")
         out: List[Dict[str, Any]] = []
         for raw in tools:
             if not isinstance(raw, dict):
-                continue
+                raise ServiceError("each tool must be an object")
             tool = raw.get("function", raw)
+            if not isinstance(tool, dict) or not isinstance(tool.get("name"), str) or not tool["name"]:
+                raise ServiceError("each tool must have a function name")
             function = {"name": tool.get("name"),
                         "description": tool.get("description", "")}
             schema = tool.get("input_schema") or tool.get("parameters")
@@ -377,6 +381,8 @@ class ServiceLayer:
         """Validate and normalise a ``/v1/messages`` payload."""
         if not isinstance(request, dict):
             raise ServiceError("request body must be a JSON object")
+        if not isinstance(request.get("stream", False), bool):
+            raise ServiceError("'stream' must be a boolean")
         raw_messages = request.get("messages")
         if not isinstance(raw_messages, list) or not raw_messages:
             raise ServiceError("'messages' must be a non-empty array")
@@ -440,15 +446,11 @@ class ServiceLayer:
                 continue
             messages.append({"role": role, "content": self._flatten(content)})
 
-        try:
-            max_tokens = request.get("max_tokens")
-            max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else max_tokens
-            if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
-                raise ValueError("not an integer")
-        except (TypeError, ValueError):
-            raise ServiceError("'max_tokens' must be an integer")
-        if max_tokens <= 0:
-            raise ServiceError("'max_tokens' must be positive")
+        max_tokens = request.get("max_tokens")
+        if max_tokens is None:
+            max_tokens = DEFAULT_MAX_TOKENS
+        if type(max_tokens) is not int or max_tokens <= 0:
+            raise ServiceError("'max_tokens' must be a positive integer")
 
         max_tokens = min(max_tokens, self.max_output_tokens)
         thinking = self._thinking_options(request, max_tokens)
@@ -527,7 +529,7 @@ class ServiceLayer:
             event = queue.get()
             kind = event.get("type")
             if kind == "error":
-                raise ServiceError(f"generation failed: {event.get('error')}")
+                raise RuntimeError(f"generation failed: {event.get('error')}")
             if kind == "prefill":
                 continue
             if kind == "token":
@@ -545,7 +547,7 @@ class ServiceLayer:
                             terminal = queue.get()
                             terminal_kind = terminal.get("type")
                             if terminal_kind == "error":
-                                raise ServiceError(
+                                raise RuntimeError(
                                     f"generation failed: {terminal.get('error')}")
                             if terminal_kind == "end":
                                 queue.stop_reason = terminal.get("reason")
@@ -560,7 +562,7 @@ class ServiceLayer:
                 queue.stop_reason = event.get("reason")
                 yield [], True
                 return
-            raise ServiceError(f"unknown strategy event type: {kind!r}")
+            raise RuntimeError(f"unknown strategy event type: {kind!r}")
 
     def _decode_stream(self, queue: Queue,
                        counter: Optional[List[int]] = None,
@@ -737,10 +739,10 @@ class ServiceLayer:
         prefill_event = queue.get()
         prefill_kind = prefill_event.get("type")
         if prefill_kind == "error":
-            raise ServiceError(
+            raise RuntimeError(
                 f"generation failed: {prefill_event.get('error')}")
         if prefill_kind != "prefill":
-            raise ServiceError(
+            raise RuntimeError(
                 f"expected prefill event, got {prefill_kind!r}")
         start_stats = dict(prefill_event.get("metrics") or {})
         yield {"type": "message_start",

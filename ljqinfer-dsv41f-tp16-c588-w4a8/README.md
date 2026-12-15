@@ -10,7 +10,7 @@
 
 使用 Linux x86-64、MACA 3.10.0、MPI 和匹配 MACA 的 Python 3.10 环境。脚本使用 `module load maca/3.10.0` 和 `maca/ompi`，需要 `mxcc`、C++ 编译器及 `mx-smi`。`config/wheels/` 仅提供离线安装的 fastokens、tokenizers、Pillow，不是完整 Python 环境。
 
-启动前检查 [设备守护脚本](scripts/guard_c588.sh)：它限定验证主机 `pm-76280002`，并检查 8 卡空闲及运行期间设备可用性。迁移到同型节点时需核对主机名、16 die 可见性和卡间拓扑，按实际环境配置，不能直接照搬节点名。`server/server.py` 中的 `devkey` 是示例值，开放访问前请更换。
+启动前检查 [设备守护脚本](scripts/guard_c588.sh)：它允许 `pm-7628` 和 `pm-76280001` 至 `pm-76280003`，并检查 8 卡空闲及运行期间设备可用性。迁移时核对主机名、16 die 可见性和卡间拓扑。前端从 `~/.config/ljqinfer/c588-api-key` 读取非空 API 密钥；启动前由服务用户在仓库外配置，仅允许该用户读取。
 
 在本实例目录中，使用干净的本地 `build/` 构建。模型权重和 `tokenizer.json` 由 `MODEL_ROOT` 提供，不随仓库分发。
 
@@ -24,6 +24,12 @@ curl -fsS http://127.0.0.1:8000/health
 ```
 
 引擎先在本机 62001 就绪，随后启动 8000 前端。原生库清单在 `build/native.sha256`，日志默认在 `logs/`，可由 `LJQINFER_LOG_DIR` 指定。停止服务使用 `bash scripts/serve.sh stop`。
+
+## Prefill GEMM 缓存验收
+
+每个进程最多保留 256 个 BF16 GEMM Plan。满载时遇到新形状，按最近使用顺序淘汰最旧的 64 个，先同步涉及的流，再释放对应的 mcBLASLt 句柄。容量限制跨形状、跨流生效。
+
+在空闲节点上独占单个 die 运行 [缓存回归](tests/check_gemm_cache.py)，通过 `MACA_VISIBLE_DEVICES` 选择设备，`EXPECTED_PCI` 指定其 PCI 地址。不要与 16-rank 引擎并跑。双流测试覆盖 4,096 种形状，峰值 256 个 Plan；每 512 种形状采样一次，八次剩余显存均为 63,313 MiB。服务验收还须实际调用 `/v1/chat/completions`，不能只检查 `/health`。
 
 ## 单机验收（c7a52ed）
 
@@ -44,4 +50,4 @@ curl -fsS http://127.0.0.1:8000/health
 
 ## 来源
 
-引擎源提交 `c7a52ed3a379329041d02a98745c1d961adac297`。除本说明和新增的 [GIT_HISTORY.md](GIT_HISTORY.md)（230 条开发提交消息）外，文件内容及 Git 权限与源提交一致。第三方依赖遵循各自许可证。构建产物、模型权重、运行缓存与日志不在归档内。
+引擎源提交 `5914f2e29dcb24299612f604b674489e6d52a501`。除本说明和新增的 [GIT_HISTORY.md](GIT_HISTORY.md)（234 条开发提交消息）外，文件内容及 Git 权限与源提交一致。第三方依赖遵循各自许可证。构建产物、模型权重、运行缓存与日志不在归档内。

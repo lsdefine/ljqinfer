@@ -1,8 +1,11 @@
-"""Eager BF16 mcblasLt. Plans contain geometry only; explicitly release after stream synchronization."""
+"""Eager BF16 mcblasLt. Each plan owns a ~256 KiB handle; bound the cache across all shapes and streams."""
 import ctypes as C
 import threading
+from collections import OrderedDict
+from itertools import islice
 from ops.c588_abi import _lib,bound,call,P,I
-_plans={};_ws_cache={};_w8_cache={};_lock=threading.Lock();_workspace=4<<20
+_MAX_PLANS = 256
+_plans=OrderedDict();_ws_cache={};_w8_cache={};_lock=threading.Lock();_workspace=4<<20
 
 def _get_ws(dev, stream_id):
     import torch
@@ -46,7 +49,11 @@ def linear(x, weight, scale=None):
         elif w.dtype!=x.dtype:raise ValueError('BF16 weights required')
         key=(x.device.index,st.cuda_stream,m,n,k);lib=_lib();ws=_get_ws(x.device,st.cuda_stream)
         with _lock:
-            if key not in _plans:
+            if key in _plans:
+                _plans.move_to_end(key)
+            else:
+                if len(_plans) >= _MAX_PLANS:
+                    _release_oldest(_MAX_PLANS // 4)
                 p=P();fn=lib.ljq_gemm_plan;fn.argtypes=[C.POINTER(P),I,I,I,I,C.c_size_t];fn.restype=I;rc=fn(C.byref(p),m,n,k,0,_workspace)
                 if rc:raise RuntimeError(f'gemm_plan {rc}')
                 _plans[key]=(p,st)
@@ -55,10 +62,23 @@ def linear(x, weight, scale=None):
         for t in (w,x,y,ws):t.record_stream(st)
     return y
 
-def close_plans():
+def _release_oldest(count):
+    """Caller holds _lock. Drain each affected stream once before deleting plans."""
     import torch
+    close = _lib().ljq_gemm_close
+    close.argtypes, close.restype = [P], None
+    streams = {}
+    for key in islice(_plans, count):
+        streams.setdefault(key[:2], []).append(key)
+    for (device, _), keys in streams.items():
+        with torch.cuda.device(device):
+            _plans[keys[0]][1].synchronize()
+            for key in keys:
+                close(_plans.pop(key)[0])
+
+
+def close_plans():
     with _lock:
-        fn=_lib().ljq_gemm_close;fn.argtypes=[P];fn.restype=None
-        for key,(p,st) in _plans.items():
-            with torch.cuda.device(key[0]):st.synchronize();fn(p)
-        _plans.clear();_ws_cache.clear();_w8_cache.clear()
+        _release_oldest(len(_plans))
+        _ws_cache.clear()
+        _w8_cache.clear()

@@ -2473,3 +2473,35 @@ Full pad regression (pad41.MKGq): 215 REQs, live B1..32 observed,
 at temps 0 and 1. Native commit sentinel KV/position test B1..32 and
 592 plan choices including empty/overflow and nonstandard slot caps passed.
 ```
+
+---
+
+```text
+deploy: allow only the four pm-7628 C588 hosts; keep idle, eight-board and live health checks
+```
+
+---
+
+```text
+C588: load per-host API key and reject missing or empty configuration
+
+Remove the embedded development key and open-access fallback. Configure ~/.config/ljqinfer/c588-api-key (0600) before startup. Four hosts tested both auth headers and rejected invalid or missing credentials with 401.
+```
+
+---
+
+```text
+HTTP: separate invalid request parameters from generation failures
+
+Validate both protocols before generation and SSE headers, share preparation, and report generator failures as server errors. Verified 40 invalid + 8 valid calls across four frontends and 6 invalid/2 one-token chat calls through C588 router. No GPU worker changes.
+```
+
+---
+
+```text
+C588: bound eager BF16 GEMM plans and release evicted mcBLASLt handles
+
+A shape-keyed cache retained 39886 handles in one failed rank (~256 KiB each). Cap at 256 plans per process, refresh hits, evict oldest 64 after synchronizing each affected stream under the existing lock. Reuse the same release path on shutdown. No change to matrix geometry or native ABI.
+
+On pm-76280002, isolated one-die MACA regression covers 4096 distinct shapes, two streams, hot reuse, BF16 results, teardown and reopening. Peak 256 resident plans.
+```

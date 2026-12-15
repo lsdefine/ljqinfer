@@ -6,10 +6,12 @@ strategy runtime stay alive behind localhost RPC when this service restarts.
 
 from __future__ import annotations
 
+import hmac
 import json
 import os
 import threading
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any, Dict, Optional
 
 import anyio
@@ -28,7 +30,10 @@ from server.service import MODEL_NAME, ServiceError, ServiceLayer
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8000
 DEFAULT_ENGINE_URL = "http://127.0.0.1:62001"
-API_KEY = "devkey"
+API_KEY = (Path.home() / '.config/ljqinfer/c588-api-key').read_text(encoding='utf-8').strip()
+if not API_KEY:
+    raise RuntimeError('Empty C588 API key')
+
 MAX_OUTPUT_TOKENS = 16384
 # Public input + maximum output limit; engine retains its 1M row capacity.
 MAX_TOTAL_TOKENS = 1024 * 1024
@@ -36,17 +41,10 @@ MAX_TOTAL_TOKENS = 1024 * 1024
 _state: Dict[str, Any] = {"service": None, "config": {}}
 
 
-def _expected_key() -> Optional[str]:
-    return API_KEY or None
-
-
 async def authorize(authorization: Optional[str] = Header(default=None),
                     x_api_key: Optional[str] = Header(default=None,
                                                       alias="x-api-key")) -> None:
     """Accept either ``Authorization: Bearer <k>`` or ``x-api-key: <k>``."""
-    expected = _expected_key()
-    if expected is None:                      # unset key == open endpoint
-        return
     supplied = x_api_key
     if not supplied and authorization:
         parts = authorization.split(None, 1)
@@ -54,7 +52,7 @@ async def authorize(authorization: Optional[str] = Header(default=None),
             supplied = parts[1]
         else:
             supplied = authorization
-    if not supplied or supplied.strip() != expected:
+    if not supplied or not hmac.compare_digest(supplied.strip().encode(), API_KEY.encode()):
         raise HTTPException(status_code=401, detail={
             "type": "error",
             "error": {"type": "authentication_error",
@@ -224,6 +222,15 @@ def _protocol_event(event: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+async def _prepare(body: Dict[str, Any]):
+    """Validate before contacting the engine or committing SSE headers."""
+    layer = _layer()
+    prepared = await anyio.to_thread.run_sync(layer.build, body)
+    if hasattr(layer._strategy, "check_ready"):
+        await anyio.to_thread.run_sync(layer._strategy.check_ready)
+    return layer, prepared
+
+
 @app.post("/v1/messages", dependencies=[Depends(authorize)])
 async def messages(request: Request):
     """Anthropic-compatible messages endpoint (streaming and blocking)."""
@@ -234,12 +241,8 @@ async def messages(request: Request):
     if not isinstance(body, dict):
         return _error_response(400, "invalid_request_error",
                                "body must be an object")
-    layer = _layer()
     try:
-        # Reject bad input before contacting the GPU backend or opening SSE.
-        prepared = await anyio.to_thread.run_sync(layer.build, body)
-        if hasattr(layer._strategy, "check_ready"):
-            await anyio.to_thread.run_sync(layer._strategy.check_ready)
+        layer, prepared = await _prepare(body)
     except ServiceError as exc:
         return _error_response(400, "invalid_request_error", str(exc))
     except BackendUnavailable as exc:
@@ -366,14 +369,7 @@ async def chat_completions(request: Request):
             400, "invalid_request_error", "malformed json")
     try:
         service_request = to_service_request(body)
-    except ServiceError as exc:
-        return _openai_error_response(400, "invalid_request_error", str(exc))
-
-    layer = _layer()
-    try:
-        prepared = await anyio.to_thread.run_sync(layer.build, service_request)
-        if hasattr(layer._strategy, "check_ready"):
-            await anyio.to_thread.run_sync(layer._strategy.check_ready)
+        layer, prepared = await _prepare(service_request)
     except ServiceError as exc:
         return _openai_error_response(400, "invalid_request_error", str(exc))
     except BackendUnavailable as exc:

@@ -25,6 +25,8 @@ def _text_content(content: Any, *, allow_images: bool = False) -> Any:
         if isinstance(item, str):
             blocks.append({"type": "text", "text": item})
         elif isinstance(item, dict) and item.get("type") in ("text", "input_text"):
+            if not isinstance(item.get("text"), str):
+                raise ServiceError("content block 'text' must be a string")
             blocks.append({"type": "text", "text": item.get("text", "")})
         elif allow_images and isinstance(item, dict) and item.get("type") == "image_url":
             image = item.get("image_url")
@@ -58,6 +60,11 @@ def to_service_request(body: Dict[str, Any]) -> Dict[str, Any]:
     """Convert an OpenAI chat request to the existing service request contract."""
     if not isinstance(body, dict):
         raise ServiceError("request body must be a JSON object")
+    options = body.get("stream_options")
+    if options is not None and not isinstance(options, dict):
+        raise ServiceError("'stream_options' must be an object")
+    if not isinstance(body.get("stream", False), bool):
+        raise ServiceError("'stream' must be a boolean")
     if body.get("n", 1) != 1:
         raise ServiceError("only n=1 is supported")
     response_format = body.get("response_format")
@@ -106,6 +113,8 @@ def to_service_request(body: Dict[str, Any]) -> Dict[str, Any]:
                 if not isinstance(call, dict):
                     raise ServiceError("each tool call must be an object")
                 function = call.get("function") or {}
+                if not isinstance(function, dict):
+                    raise ServiceError("tool call 'function' must be an object")
                 name = function.get("name")
                 if not name:
                     raise ServiceError("tool call function name is required")

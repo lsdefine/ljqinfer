@@ -7,7 +7,8 @@
 - 主存前缀缓存 50 GiB，环境变量 `LJQINFER_COLD_BYTES` 可调。
 - 新 prefill 超过 128K 时，等待当前 decode 批次完成后上车。
 - OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`，支持普通和流式输出。
-- 图片使用 base64 Data URL；含图请求跳过主存前缀缓存。
+- 图片使用 base64 Data URL。
+- 含图请求与纯文本请求共用主存前缀缓存。按预处理后的图片内容和布局识别图片；替换图片时可复用此前的相同前缀。重放窗口内的图片仍参与视觉编码。
 - 模型名 `deepseek-v41-flash`，默认 API key：`devkey`。
 - 未传 `temperature`（或传 `null`）默认 `1`；显式 `0` 保留贪心，显式 `1` 启用采样，支持 `top_p`（例如0.95）；`top_p=1` 为全分布采样。
 
@@ -117,6 +118,6 @@ A2-2 的冷缓存改动已纳入来源提交 `1f05dd3`：缓存核心与 Torch �
 
 ## 来源
 
-单机引擎更新至 `44bd3e8`，保留归档仓统一的 CPU 冷缓存组件和示例 `devkey`；部署前请更换。
+单机引擎更新至 `9bf4cbb`，保留归档仓统一的 CPU 冷缓存组件和示例 `devkey`；部署前请更换。
 速度见[主 README](../README.md)（单机验收与历史服务日志分列），578 条开发提交消息见 [GIT_HISTORY.md](GIT_HISTORY.md)。
 归档不含 `.git`、模型权重、`.so` 与运行日志；`config/cluster.json` 与部分自检脚本保留了开发内网地址作为配置范例，部署时按实际改写。

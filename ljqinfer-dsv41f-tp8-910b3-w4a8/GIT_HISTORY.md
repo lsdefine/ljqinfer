@@ -7427,3 +7427,14 @@ B7 115.23->77.79 (B1 34.30->34.38). Not a paired kernel benchmark.
 Live B1..8, queue 16, invalid IDs, cancel, both APIs, 17 unique codes
 plus 36/36 padded B5..7 codes passed. QA 22/26 (two math misses x2).
 ```
+
+---
+
+```text
+Enable multimodal prefix reuse on Ascend TP8 without changing model IDs
+
+Port the C588 6888fe7 patch-normalized prefix keys and replay-aware
+OPEN exchange. Keep existing model paths outside this commit. Verified
+nine live image prompts per A2 host: warm 2294/2295, changed image
+2064/2295, two images 2788/2789; red/blue and replacement answers correct.
+```

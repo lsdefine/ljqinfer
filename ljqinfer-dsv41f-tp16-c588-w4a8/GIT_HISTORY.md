@@ -2505,3 +2505,20 @@ A shape-keyed cache retained 39886 handles in one failed rank (~256 KiB each). C
 
 On pm-76280002, isolated one-die MACA regression covers 4096 distinct shapes, two streams, hot reuse, BF16 results, teardown and reopening. Peak 256 resident plans.
 ```
+
+---
+
+```text
+Reuse cold prefixes across multimodal requests without changing model IDs
+
+Index normalized image patches and grid geometry with one BLAKE2b-128
+negative key per image on the cache owner. Use it for admission, restore
+and publication. Exchange images at open after restore: all TP ranks skip
+only spans ending before replay. No device path or radix core changes.
+
+C588 TP16: same answers on 11 before/after prompts including RGB swaps;
+8 more 32K checks, 24/24 mixed concurrent images (B5 observed) and five
+16621-token cold/warm pairs, median TTFT 1068/266 ms, warm hit 16620.
+10 cold tests and image identity test pass. Four legacy modules cannot
+import ops.prefill.moe_units or ops.maca_collective (absent in parent).
+```

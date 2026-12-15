@@ -215,9 +215,9 @@ class Engine:
         return lease
 
     def uncached_tokens(self, tokens, images=None):
-        if images or not getattr(self, 'cold_enabled', False):
+        if not getattr(self, 'cold_enabled', False):
             return len(tokens)
-        lease = self._cold_lookup(tokens)
+        lease = self._cold_lookup(images.cache_tokens if images else tokens)
         try:
             return len(tokens) - (lease.token_count if lease is not None else 0)
         finally:
@@ -231,7 +231,7 @@ class Engine:
         window replay with the uncached suffix in one encoder call.
         """
         cache = getattr(self, 'cold', None)
-        if not getattr(self, 'cold_enabled', False) or self.past.image_spans.get(row.slot):
+        if not getattr(self, 'cold_enabled', False):
             return 0
         from model.cold import restore_prefix_tp
         past = self.past
@@ -255,7 +255,7 @@ class Engine:
     def _cold_store(self, row, tokens, end):
         """Publish one committed chunk; the lease advances to the new endpoint."""
         cache = getattr(self, 'cold', None)
-        if cache is None or row.lease is None or self.past.image_spans.get(row.slot):
+        if cache is None or row.lease is None:
             return
         from model.cold import store_chunk
         align = getattr(self, 'cold_align', 1)
@@ -339,7 +339,6 @@ class Engine:
         self.prefill_logits = torch.empty((1, self.compute.c['vocab_size']),
                                           dtype=torch.float32, device='cpu', pin_memory=True)
         self.rows, self.next_id, self.failed = {}, 0, None
-        self.pending_spans = []
         return self
 
     def _scheduler_live(self):
@@ -382,7 +381,7 @@ class Engine:
             raise RequestTooLong('prompt leaves no Q6 headroom under row_cap=%d' % self.row_cap)
         return min(max_new, room)
 
-    def open_row(self, tokens, temp=0.0, thinking_budget_tokens=None):
+    def open_row(self, tokens, temp=0.0, thinking_budget_tokens=None, *, images=None, count=0):
         import torch
         self.validate_request(tokens, 1, temp)
         dec, past = self._bound_decode(self.past), self.past
@@ -400,12 +399,13 @@ class Engine:
             event.record()
             return event
         row.slot = past.alloc()
-        if self.pending_spans:
-            past.image_spans[row.slot] = tuple(self.pending_spans)
-            self.pending_spans = []
         try:
-            for start, end in self._prefill_spans(
-                    self._cold_restore(row, tokens), len(tokens)):
+            # Only the cache owner sees image keys. TP peers receive ordinary IDs.
+            keys = images.cache_tokens if images else tokens
+            hit = self._cold_restore(row, keys)
+            if count:
+                self.exchange_images(row.slot, count, hit - past.window, images)
+            for start, end in self._prefill_spans(hit, len(tokens)):
                 past.ensure(row.slot, end)
                 begin = max(0, start-past.window) if row.slot in past.replay_pending else start
                 begin_event = mark() if self.rank == 0 else None
@@ -417,7 +417,7 @@ class Engine:
                 if past.pos[row.slot] != start:
                     raise RuntimeError('prefill model must not commit position')
                 past.set_pos(row.slot, end)
-                self._cold_store(row, tokens, end)
+                self._cold_store(row, keys, end)
             ced_begin = mark() if self.rank == 0 else None
             output = self._bound_compute(past).finish_prefill(past=past, slot=row.slot)
             ced_end = mark() if self.rank == 0 else None
@@ -509,7 +509,7 @@ class Engine:
             self.failed = exc
             raise
 
-    def exchange_images(self, count, images=None):
+    def exchange_images(self, slot, count, replay_start, images):
         """Validated patches only; transport and output storage is preallocated."""
         import torch
         import torch.distributed as dist
@@ -517,11 +517,10 @@ class Engine:
         if not 0 < count <= MAX_IMAGES:
             raise RuntimeError('invalid image count')
         vision, spans, offset = self.vision, [], 0
-        slot = self.past.free_slots[-1]
         for i in range(count):
             meta = vision.meta
             if self.rank == 0:
-                image = images[i]
+                image = images.records[i]
                 meta.numpy()[:] = (image['start'], image['length'], *image['grid'],
                                    *image['llm_grid'], *image['patches'].shape)
             dist.broadcast(meta, self.ctrl_root, group=self.ctrl)
@@ -529,9 +528,12 @@ class Engine:
             if (rows != gh*gw or cols != 588 or rows > vision.max_patches or
                     offset + length > vision.outputs.shape[1]):
                 raise RuntimeError('invalid validated vision metadata')
+            # All ranks know the restored window and see identical metadata.
+            if start + length <= replay_start:
+                continue
             patches = vision.patch_host[:rows]
             if self.rank == 0:
-                patches.copy_(torch.from_numpy(images[i]['patches']))
+                patches.copy_(torch.from_numpy(image['patches']))
             dist.broadcast(patches, self.ctrl_root, group=self.ctrl)
             device_patches = vision.patch_device[:rows]
             device_patches.copy_(patches)
@@ -540,7 +542,8 @@ class Engine:
                                      vision.outputs[slot, offset:offset+length])
             spans.append((start, features))
             offset += length
-        self.pending_spans = spans
+        if spans:
+            self.past.image_spans[slot] = tuple(spans)
 
     def command(self, op=None, arg=0, ids=(), temp_milli=0, *, tokens=None, images=None, thinking_budget_tokens=0, meta=None):
         """One header collective, followed by the operation's ordered payload/work."""
@@ -550,12 +553,13 @@ class Engine:
             if self.rank != 0 or len(ids) > self.max_batch:
                 raise ValueError('rank zero publishes at most four rows')
             self.hdr.zero_()
-            self.hdr[:HEAD] = self.hdr.new_tensor((op, arg, len(ids), temp_milli, thinking_budget_tokens))
+            self.hdr[:HEAD] = self.hdr.new_tensor((op, arg, len(ids), temp_milli,
+                                                       thinking_budget_tokens, len(images.records) if images else 0))
             for i, rid in enumerate(ids):
                 self.hdr[HEAD+i] = rid
         dist.broadcast(self.hdr, self.ctrl_root, group=self.ctrl)
         te = time.perf_counter()
-        op, arg, n, temp_milli, budget = self.hdr[:HEAD].tolist()
+        op, arg, n, temp_milli, budget, count = self.hdr[:HEAD].tolist()
         if not 0 <= n <= self.max_batch:
             raise RuntimeError('invalid control header')
         ids = self.hdr[HEAD:HEAD+n].tolist()
@@ -569,8 +573,6 @@ class Engine:
             if self.rank != 0:
                 self.oob.rebuild()
             return True
-        if op == OP_IMAGE:
-            return self.exchange_images(arg, images)
         if op == OP_OPEN:
             # A row id can come back round, and the row it names is still
             # here until its closure has finished crossing.
@@ -582,7 +584,7 @@ class Engine:
                 buf.numpy()[:] = tokens
             dist.broadcast(buf, self.ctrl_root, group=self.ctrl)
             row = self.open_row(buf.tolist(), temp=temp_milli/1000.0,
-                                thinking_budget_tokens=budget)
+                                thinking_budget_tokens=budget, images=images, count=count)
             self.rows[ids[0]] = row
             return row
         if op == OP_RECV:
@@ -906,10 +908,8 @@ class Engine:
         t0 = time.perf_counter()
         rid, self.next_id = self.next_id, self.next_id + 1
         self.reservations[rid] = pages
-        if images:
-            self.command(OP_IMAGE, len(images.records), images=images.records)
         row = self.command(OP_OPEN, len(tokens), (rid,),
-                           int(round(float(temperature)*1000)), tokens=tokens,
+                           int(round(float(temperature)*1000)), tokens=tokens, images=images,
                            thinking_budget_tokens=thinking_budget_tokens)
         lane = Lane(rid, row, self.eos_id, limit, emit=emit, cancel=cancel,
                     queue_seconds=queue_seconds, prompt=len(tokens), t0=t0,
@@ -999,6 +999,7 @@ class RequestBusy(Exception):
 @dataclass(frozen=True)
 class PreparedImages:
     records: tuple
+    cache_tokens: tuple
 
 
 def prepare_images(tokens, payload):
@@ -1011,7 +1012,18 @@ def prepare_images(tokens, payload):
         return None
     import copy
     images = validate_payload(tokens, copy.deepcopy(payload))['images']
-    return PreparedImages(tuple(dict(im, patches=patchify(im)) for im in images))
+    # Prefix identity = normalized visual input + layout at its first position.
+    # Negative keys cannot alias vocabulary IDs; never feed them to the model.
+    from hashlib import blake2b
+    from struct import pack
+    keys = list(tokens)
+    for im in images:
+        im['patches'] = patchify(im)
+        digest = blake2b(digest_size=16, person=b'vision-v1')
+        digest.update(pack('>4I', *im['grid'], *im['llm_grid']))
+        digest.update(im['patches'])
+        keys[im['start']] = -1 - int.from_bytes(digest.digest(), 'big')
+    return PreparedImages(tuple(images), tuple(keys))
 
 
 class RequestTooLong(ValueError):
@@ -1020,7 +1032,7 @@ class RequestTooLong(ValueError):
 
 # Same control vocabulary and boarding policy as S:/strategy/decode_worker.py.
 VISION_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
-OP_STOP, OP_OPEN, OP_STEP, OP_CLOSE, OP_IMAGE, OP_MIGRATE = 0, 1, 2, 3, 4, 5
+OP_STOP, OP_OPEN, OP_STEP, OP_CLOSE, OP_MIGRATE = 0, 1, 2, 3, 5
 # A hand-off is two half operations, one per engine instance, named by the
 # peer *global* rank: the fabric spans hosts even though a shard does not.
 OP_SEND, OP_RECV = 6, 7
@@ -1042,7 +1054,7 @@ ADOPT_FIELDS = 9
 COLD_METRICS = dict(stored_blocks='stored_blocks', stored_tokens='stored_tokens',
                     lookup_seconds='lookup_seconds', load_seconds='load_seconds',
                     store_seconds='store_seconds', store_drain_seconds='drain_seconds')
-HEAD, Q = 5, 6
+HEAD, Q = 6, 6
 BOARD_EVERY, BOARD_GRACE_S = 4, 0.003
 
 

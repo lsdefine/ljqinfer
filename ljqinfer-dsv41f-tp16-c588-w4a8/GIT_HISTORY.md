@@ -2522,3 +2522,31 @@ C588 TP16: same answers on 11 before/after prompts including RGB swaps;
 10 cold tests and image identity test pass. Four legacy modules cannot
 import ops.prefill.moe_units or ops.maca_collective (absent in parent).
 ```
+
+---
+
+```text
+Serve 1214 W4A8 on C588 without changing the TP16 compute layout
+
+Normalize added per-channel W8 projections and unpack signed MTP W4 by die. Map split Engram tables with FP32 scales. Update model, tokenizer and cold namespace defaults. Allow nohup exec before the readiness check.
+
+Validated 190728 tensor entries across four hosts, sampled draft reconstruction on all slices, 16 rank boot per host and nine multimodal prefix requests per engine.
+```
+
+---
+
+```text
+Bound TP16 BF16 SUM scratch at construction, not by request shape
+
+Per-length FP32 buffers kept 9 GiB live after just 124 image embedding sizes. Preallocate 80 MiB eager and two fixed 2.5 MiB stream arenas for graph capture. Split by arena and reject extra streams rather than growing or aliasing. No graph pointer eviction.
+
+C588 TP16: new 3-stream test checks exact sums, stable addresses, constant allocated bytes and stream overflow. 1214 engine: 16K image prefill, 124 lengths and another 16K pass; rank0 stays at 50000 MiB vs prior MACA 2 on all ranks.
+```
+
+---
+
+```text
+Preserve TP16 reduction geometry on every capture stream
+
+The leak came from variable prefill lengths, not fixed decode graphs. Preallocate three equal 80 MiB buffers so capture order cannot introduce extra collectives. TP16 hardware test verifies the native call sizes up to 8193 rows, one call for B32-equivalent hidden, exact results and constant live storage.
+```

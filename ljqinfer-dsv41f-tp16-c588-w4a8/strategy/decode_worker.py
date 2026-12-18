@@ -31,7 +31,7 @@ if (1 not in DECODE_BATCHES or len(set(DECODE_BATCHES)) != len(DECODE_BATCHES)
     raise ValueError(f'DECODE_BATCHES={DECODE_BATCHES} must be strictly ascending, contain 1, and stay <= SLOTS={SLOTS}')
 if DECODE_BATCHES[-1] != SLOTS:
     DECODE_BATCHES = DECODE_BATCHES + (SLOTS,)
-COLD_NAMESPACE = 'dsv41f-1017-w4a8-c588-tp16'
+COLD_NAMESPACE = 'dsv41f-1214-w4a8-c588-tp16'
 COLD_CACHE_BYTES = 200 << 30  # 200 GiB lazy HostArena on 1 TiB host RAM
 
 
@@ -934,7 +934,7 @@ class RequestTooLong(ValueError):
 
 
 # Same control vocabulary and boarding policy as S:/strategy/decode_worker.py.
-VISION_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+VISION_ROOT = '/data/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend'
 OP_STOP, OP_OPEN, OP_STEP, OP_CLOSE, OP_MIGRATE = 0, 1, 2, 3, 5
 # A hand-off is two half operations, one per engine instance, named by the
 # peer *global* rank: the fabric spans hosts even though a shard does not.

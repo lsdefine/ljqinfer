@@ -8,7 +8,7 @@ from model.weights import prepare_rank
 from model.engram import EngramHash
 from model.capacity import allocate_past
 from model.prefill_build import build_prefill,PrefillParallel
-from ops.eptp16_engram import EngramRows
+from model.c588_release import dense, draft, host_table
 from ops.prefill.parallel16 import die_weights
 def mount(root,rank,dev,comm,limits,chunk):
     index=json.loads((root/'quant_model_weights.safetensors.index.json').read_text())['weight_map'];cfg=json.loads(Path('model/v41_config.json').read_text());ht={};w={}
@@ -28,7 +28,7 @@ def mount(root,rank,dev,comm,limits,chunk):
         if k in ('embed.weight','norm.weight','head.weight'):groups[-1].append(k)
         elif k.startswith('layers.') and '.experts.' not in k and '.engram.embed.' not in k:groups[int(k.split('.')[1])].append(k)
      for i in range(-1,40):
-        raw={k:get(k) for k in groups[i]};board=prepare_rank(raw,rank//2); local=die_weights(board,rank);w.update({k:v.to(dev).contiguous() for k,v in local.items()});del raw,board,local
+        raw=dense(get,groups[i]);board=prepare_rank(raw,rank//2); local=die_weights(board,rank);w.update({k:v.to(dev).contiguous() for k,v in local.items()});del raw,board,local
         if i<0:continue
         stem=f'layers.{i}.ffn';replicas=1;board_id=rank//2;half=rank%2;r0,r1=half*576,(half+1)*576;s0,s1=half*1152,(half+1)*1152
         for key,k,n in [('w13',5120,2304),('w2',1152,5120)]:
@@ -44,17 +44,17 @@ def mount(root,rank,dev,comm,limits,chunk):
             assert ep12.reorder(bank.data_ptr(),bank.numel()*bank.element_size()//512,0,torch.cuda.current_stream().cuda_stream)==0
             w[stem+'.'+key+'.weight']=bank;bank._ordinal=True;w[stem+'.'+key+'.scale']=scale
         if i in (1,14):
-            prefix=f'layers.{i}.engram.embed';table=EngramRows(root/index[prefix+'.weight'],prefix);table.scale=table.exponent;ht[i]=table
+            prefix=f'layers.{i}.engram.embed';ht[i]=host_table(root,index,get,prefix)
         if rank==0:print('mounted',i,flush=True)
      for i in range(3):
-        stem=f'mtp.{i}';raw={k:get(k) for k in index if k.startswith(stem+'.') and '.experts.' not in k};board=prepare_rank(raw,rank//2);local=die_weights(board,rank);w.update({k:v.to(dev).contiguous() for k,v in local.items()});del raw,local,board
+        stem=f'mtp.{i}';raw=dense(get,(k for k in index if k.startswith(stem+'.') and '.experts.' not in k));board=prepare_rank(raw,rank//2);local=die_weights(board,rank);w.update({k:v.to(dev).contiguous() for k,v in local.items()});del raw,local,board
         for name,n,k in [('w13',288,5120),('w2',5120,144)]:
            bank=torch.empty((128,n,k),device=dev,dtype=torch.bfloat16)
            for e in range(128):
               pre=f'{stem}.ffn.experts.{e}.'
               if name=='w13':
-                 for off,j in enumerate((1,3)):bank[e,off*144:(off+1)*144].copy_(get(pre+f'w{j}.weight').narrow(0,rank*144,144))
-              else:bank[e].copy_(get(pre+'w2.weight').narrow(1,rank*144,144))
+                 for off,j in enumerate((1,3)):bank[e,off*144:(off+1)*144].copy_(draft(get,pre+f'w{j}',rank))
+              else:bank[e].copy_(draft(get,pre+'w2',rank))
            w[stem+'.ffn.'+name+'.bf16']=bank
         if rank==0:print('MOUNT_DRAFT',i,flush=True)
     with safe_open(root/'optional/quarot.safetensors',framework='pt') as f:w['engram.rotation']=f.get_tensor('global_rotation')[:32,:32].float().contiguous().to(dev)

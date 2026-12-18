@@ -55,13 +55,13 @@ class Parallel16(PrefillParallel):
     def sum(self, tensor):
         if tensor.dtype == torch.bfloat16 and tensor.is_contiguous():
             stream = torch.cuda.current_stream(self.device).cuda_stream
-            chunk = min(tensor.numel(), 4096*5120)
-            if not chunk: return tensor
-            key = (stream, chunk)
-            if key not in self._fp32_scratch:
-                self._fp32_scratch[key] = torch.empty(chunk, device=self.device, dtype=torch.float32)
-            scratch = self._fp32_scratch[key]
-            for part in tensor.view(-1).split(chunk):
+            if not tensor.numel(): return tensor
+            scratch = self._fp32_scratch.get(stream)
+            if scratch is None:
+                if not self._graph_scratch:
+                    raise RuntimeError('TP16 SUM exceeded the preallocated stream budget')
+                scratch = self._fp32_scratch[stream] = self._graph_scratch.pop()
+            for part in tensor.view(-1).split(scratch.numel()):
                 rc = self._sum32(part.data_ptr(), scratch.data_ptr(), part.numel(), self.comm, stream)
                 if rc: raise RuntimeError(f'ljq_sum_fp32: {rc}')
         else:
@@ -83,7 +83,15 @@ class Parallel16(PrefillParallel):
         self._sum32 = self._sumlib.ljq_sum_fp32
         self._sum32.argtypes = [C.c_void_p,C.c_void_p,C.c_int,C.c_void_p,C.c_void_p]
         self._sum32.restype = C.c_int
-        self._fp32_scratch = {}
+        # Stable addresses for graph replay. Each stream orders its own reductions;
+        # varying input lengths change only the native count, never the allocation.
+        main = torch.cuda.current_stream(self.device).cuda_stream
+        # Match the original 4096 x 5120 collective limit on every stream.
+        # Graph capture order must not affect the number of collectives.
+        def workspace():
+            return torch.empty(4096 * 5120, device=self.device, dtype=torch.float32)
+        self._fp32_scratch = {main: workspace()}  # eager prefill + vision
+        self._graph_scratch = [workspace(), workspace()]  # decode and CED
         self.ep_rank = self.rank
         for name in ('mcclSend','mcclRecv'):
             getattr(self.lib, name).argtypes = [C.c_void_p,C.c_size_t,C.c_int,C.c_int,C.c_void_p,C.c_void_p]

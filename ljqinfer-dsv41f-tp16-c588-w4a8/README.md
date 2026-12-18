@@ -16,7 +16,7 @@
 在本实例目录中，使用干净的本地 `build/` 构建。模型权重和 `tokenizer.json` 由 `MODEL_ROOT` 提供，不随仓库分发。
 
 ```bash
-export MODEL_ROOT="$HOME/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend"
+export MODEL_ROOT="$HOME/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend"
 export PYTHON="$HOME/py310_maca/bin/python3"
 bash scripts/build.sh
 bash scripts/serve.sh start
@@ -25,6 +25,10 @@ curl -fsS http://127.0.0.1:8000/health
 ```
 
 引擎先在本机 62001 就绪，随后启动 8000 前端。原生库清单在 `build/native.sha256`，日志默认在 `logs/`，可由 `LJQINFER_LOG_DIR` 指定。停止服务使用 `bash scripts/serve.sh stop`。
+
+## TP16 SUM 工作区验收
+
+每个 rank 在初始化时为三条流各分配 80 MiB FP32 工作区（共 240 MiB）。输入长度只影响分块，不新增常驻缓冲。独占空闲节点运行 [16-rank 回归](tests/check_tp16_sum_budget.py)，检查原生归约次数、数值和地址稳定性。
 
 ## Prefill GEMM 缓存验收
 
@@ -51,4 +55,4 @@ curl -fsS http://127.0.0.1:8000/health
 
 ## 来源
 
-引擎源提交 `6888fe7b1ff8a851c4a5d329de4703b0904bc311`。除本说明和新增的 [GIT_HISTORY.md](GIT_HISTORY.md)（235 条开发提交消息）外，文件内容及 Git 权限与源提交一致。第三方依赖遵循各自许可证。构建产物、模型权重、运行缓存与日志不在归档内。
+引擎源提交 `3cad27e8407d266bce19dd21711fc4fd7461007f`。除本说明和新增的 [GIT_HISTORY.md](GIT_HISTORY.md)（238 条开发提交消息）外，文件内容及 Git 权限与源提交一致。第三方依赖遵循各自许可证。构建产物、模型权重、运行缓存与日志不在归档内。

@@ -1,7 +1,8 @@
 """Fixed-width batch step timing: everyone boards in the same grace window."""
+import os
 import json, threading, time, urllib.request
 
-PORT, KEY = 8000, "devkey"
+PORT, KEY = 8000, os.environ["OPENAI_API_KEY"]
 PROMPT = "Count slowly and describe what you see around you in detail."
 
 

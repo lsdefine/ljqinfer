@@ -11,13 +11,14 @@ many distinct answers, how often each, and where in the tensor they differ.
 A tail-heavy difference means the last, partly filled tile is reading what the
 previous run left behind.
 """
+import os
 import sys
 from collections import Counter
 
 import torch
 import torch.distributed as dist
 
-sys.path.insert(0, '/mnt/data/kw/ljqinfer_dsv41f_tp8')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from strategy.decode_worker import bootstrap        # noqa: E402
 from tests.batch_probe import _prefill              # noqa: E402

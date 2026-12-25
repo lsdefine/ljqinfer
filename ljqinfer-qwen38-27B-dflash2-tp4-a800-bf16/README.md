@@ -14,8 +14,8 @@ Dedicated A800 PCIe CUDA BF16 engine on `10.176.40.140`, physical GPU **4–7**.
 ## Deployment
 Root: `/data/ljq/src/ljqinfer_qwen_tp4`
 Python: `/data/ljq/vllm-env/bin/python`
-Target: `/data1/models/Huihui-Qwen3.8-27B-abliterated`
-Draft: `/data1/models/Qwen3.8-27B-DFlash2`
+Target: `$QWEN_WEIGHTS`
+Draft: `$QWEN_DRAFT`
 
 Foreground:
 ```bash

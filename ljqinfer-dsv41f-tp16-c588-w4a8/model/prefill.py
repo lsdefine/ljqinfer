@@ -1,8 +1,9 @@
 """DSv4.1 eager encoder/source20/CED. Past is the only persistent state owner.
 The caller reserves pages, commits pos and restores cold carry. One serialized
-call lane per Past; eager encoder, bounded CED graph, no private persistent KV.
+call lane per Past; eager encoder, bounded CED plan, no private persistent KV.
 """
 from dataclasses import dataclass
+from ops.prefill.token_rows import scatter
 import torch
 from ops.prefill import residual as r
 from model.engram_prefetch import EngramPrefetch
@@ -31,7 +32,7 @@ class PrefillModel:
         self.index_workspace = IndexWorkspace(self.engram_workspace, capacity, config, parallel.world)
         self.prefetch = EngramPrefetch(self.encoder, device=self.device, length=length)
         self.closed = False
-        self.ced_graph = None
+        self.ced_plan = None
 
     def select(self, *, past, length, phase, capacity=None):
         capacity = self.capacity if capacity is None else capacity
@@ -85,16 +86,7 @@ class PrefillModel:
         if (m >= 256 and getattr(par, 'token_shard_encoder', False)
                 and par.world == 16 and self.encoder[0].engram is None and not images):
             # Vocabulary shards are disjoint: at most one nonzero vector per row.
-            share = (m + par.world - 1) // par.world
-            padded = share * par.world
-            src = hidden.float().contiguous()
-            if padded != m:
-                buf = src.new_zeros((padded, src.shape[1]))
-                buf[:m].copy_(src)
-                src = buf
-            out = hidden.new_empty((share, hidden.shape[1]), dtype=torch.float32)
-            par.scatter(src, out=out)
-            hidden = out.to(hidden.dtype)
+            hidden = scatter(hidden, par).to(hidden.dtype)
         else:
             par.sum(hidden)
         for offset, features in images:
@@ -186,15 +178,15 @@ class PrefillModel:
         end = tail['end']
         if tail['start'] != max(0, end-CED_ROWS):
             raise ValueError('finish requires the entire CED128 suffix')
-        if self.ced_graph is None:
-            from model.prefill_ced import CEDGraph
-            self.ced_graph = CEDGraph(self)
-        return self.ced_graph(slot)
+        if self.ced_plan is None:
+            from model.prefill_ced import CEDPlan
+            self.ced_plan = CEDPlan(self)
+        return self.ced_plan(slot)
 
     def close(self):
         if not self.closed:
-            if self.ced_graph is not None:
-                self.ced_graph.close()
-                self.ced_graph = None
+            if self.ced_plan is not None:
+                self.ced_plan.close()
+                self.ced_plan = None
             self.prefetch.close()
             self.closed = True

@@ -10,7 +10,8 @@ import os
 import torch
 from pathlib import Path
 
-_DIR = Path('/mnt/data/kw/ljqinfer_dsv4f_tp8/ops')
+_DIR = Path(os.environ.get('DSV4_OPS_DIR') or
+            Path(__file__).resolve().parents[3] / 'ljqinfer-dsv4f-0731-tp8-a100-nvlink-sm80' / 'ops')
 _SRC = ['dsv4_wgemm.cu', 'prefill_moe_cutlass_gemm.cu', 'sparse_attn_paged.cu',
         'paged_io.cu', 'compressor_tail.cu', 'index_score.cu', 'peer_ar_ipc.cu']
 

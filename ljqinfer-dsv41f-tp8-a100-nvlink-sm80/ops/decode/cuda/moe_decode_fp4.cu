@@ -33,18 +33,19 @@ __device__ __forceinline__ void fp4x8_to_bf16x8(uint32_t p, uint32_t o[4]) {
   const uint32_t LO_A = 0xC0800000u, LO_B = 0xC0804000u;
   const uint32_t HI_A = 0x3F3F3F00u, HI_B = 0x40404040u;
   const uint32_t mag = p & 0x77777777u;
-  const uint32_t sgh = p & 0x80808080u;
-  const uint32_t sgl = (p << 4) & 0x80808080u;
+  // Interleave the sign bytes first; mask after PRMT so OR and mask
+  // can share a single ternary logic instruction.
+  const uint32_t sgl = p << 4;
   {
     const uint32_t lo = __byte_perm(LO_A, LO_B, mag);          // PRMT uses c[15:0]
-    const uint32_t hi = __byte_perm(HI_A, HI_B, mag) | __byte_perm(sgl, sgh, 0x5140u);
+    const uint32_t hi = __byte_perm(HI_A, HI_B, mag) | (__byte_perm(sgl, p, 0x5140u) & 0x80808080u);
     o[0] = __byte_perm(lo, hi, 0x5140u);
     o[1] = __byte_perm(lo, hi, 0x7362u);
   }
   {
     const uint32_t sel = mag >> 16;
     const uint32_t lo = __byte_perm(LO_A, LO_B, sel);
-    const uint32_t hi = __byte_perm(HI_A, HI_B, sel) | __byte_perm(sgl, sgh, 0x7362u);
+    const uint32_t hi = __byte_perm(HI_A, HI_B, sel) | (__byte_perm(sgl, p, 0x7362u) & 0x80808080u);
     o[2] = __byte_perm(lo, hi, 0x5140u);
     o[3] = __byte_perm(lo, hi, 0x7362u);
   }
@@ -212,6 +213,200 @@ __global__ void moe_decode_down_fp4_kernel(
   }
 }
 
+namespace {
+// Segments of up to two routes to one expert. A single CTA builds the
+// schedule in device memory; graph dimensions only depend on logical T.
+constexpr int TILE = 2;
+struct Tile { int expert, count, slot[TILE]; };
+__global__ void route_tiles(const int64_t* ids, int n, int* size, Tile* jobs,
+                            const uint4* x, uint4* xp) {
+  // CTA 0 schedules routes. Each other CTA packs one 5120-BF16 row
+  // as uint4[5][4][32] from [5][32][4], once for all six routes.
+  if (blockIdx.x) {
+    int i=(blockIdx.x-1)*640+threadIdx.x;
+    xp[(i/128)*128+(i%4)*32+((i/4)%32)]=x[i];
+    return;
+  }
+  __shared__ int counts[384], offset[384], used;
+  int i = threadIdx.x;
+  if (i < 384) counts[i] = 0;
+  if (i == 0) used = 0;
+  __syncthreads();
+  int e = i < n ? int(ids[i]) : 0;
+  int r = i < n ? atomicAdd(&counts[e], 1) : 0;
+  __syncthreads();
+  if (i < 384 && counts[i]) offset[i] = atomicAdd(&used, (counts[i] + TILE-1)/TILE);
+  __syncthreads();
+  if (i == 0) *size = used;
+  if (i < n) {
+    Tile &j = jobs[offset[e] + r/TILE];
+    j.slot[r%TILE] = i;
+    if (!(r%TILE)) { j.expert = e; j.count = min(TILE, counts[e]-r); }
+  }
+}
+using bf = __nv_bfloat16;
+using pairbf = __nv_bfloat162;
+
+// One warp per channel. Preserve the two BF16 partial sums and original
+// reduction tree. Each packed word and scale feeds R different inputs.
+template<int R>
+__device__ __forceinline__ void group_gu(const bf *x, const uint8_t *w,
+    const uint8_t *s, bf *mid, const Tile &j, int n) {
+  constexpr int K=5120, N=288;
+  int lane = threadIdx.x & 31;
+  int row = j.expert*2*N+n;
+  int slots[R]; float g[R]={}, u[R]={};
+  #pragma unroll
+  for(int r=0;r<R;r++) slots[r]=j.slot[r];
+  #pragma unroll
+  for(int q=lane; q<160; q+=32) {
+    int idx = row*160+q;
+    uint4 a = ((const uint4*)w)[idx], b=((const uint4*)w)[idx+N*160];
+    float ag=e8m0_scale(s[idx]), au=e8m0_scale(s[idx+N*160]);
+    float2 fg[R][2], fu[R][2];
+    #pragma unroll
+    for(int part=0;part<2;part++) {
+      pairbf ga[R], ua[R];
+      #pragma unroll
+      for(int r=0;r<R;r++) ga[r]=ua[r]=__float2bfloat162_rn(0.f);
+      #pragma unroll
+      for(int i=0;i<2;i++) {
+        int c=2*part+i;
+        uint32_t wg[4],wu[4];
+        fp4x8_to_bf16x8(((uint32_t*)&a)[c],wg);
+        fp4x8_to_bf16x8(((uint32_t*)&b)[c],wu);
+        #pragma unroll
+        for(int r=0;r<R;r++) {
+          // Consecutive lanes now read consecutive 16-byte vectors.
+          uint4 v = *(const uint4*)(x+(slots[r]/6)*K+(q/32)*1024+c*256+lane*8);
+          #pragma unroll
+          for(int l=0;l<4;l++) {
+            ga[r]=__hfma2(((pairbf*)&v)[l],((pairbf*)wg)[l],ga[r]);
+            ua[r]=__hfma2(((pairbf*)&v)[l],((pairbf*)wu)[l],ua[r]);
+          }
+        }
+      }
+      #pragma unroll
+      for(int r=0;r<R;r++) {
+        fg[r][part]=__bfloat1622float2(ga[r]); fu[r][part]=__bfloat1622float2(ua[r]);
+      }
+    }
+    #pragma unroll
+    for(int r=0;r<R;r++) {
+      g[r]=fmaf(fg[r][0].x+fg[r][0].y+fg[r][1].x+fg[r][1].y,ag,g[r]);
+      u[r]=fmaf(fu[r][0].x+fu[r][0].y+fu[r][1].x+fu[r][1].y,au,u[r]);
+    }
+  }
+  #pragma unroll
+  for(int d=16;d;d>>=1)
+    #pragma unroll
+    for(int r=0;r<R;r++) {
+      g[r]+=__shfl_down_sync(~0u,g[r],d); u[r]+=__shfl_down_sync(~0u,u[r],d);
+    }
+  if(!lane) {
+    #pragma unroll
+    for(int r=0;r<R;r++) {
+      float a=fminf(__bfloat162float(__float2bfloat16_rn(g[r])),10.f), b=fminf(fmaxf(__bfloat162float(__float2bfloat16_rn(u[r])),-10.f),10.f);
+      // Transpose each full 4x4 tile of eight-element vectors for Down.
+      // The last 32 elements already feed four consecutive lanes.
+      int dst = n < 256 ? (n/128)*128 + (n/8%4)*32 + (n/32%4)*8 + n%8 : n;
+      mid[slots[r]*N+dst]=__float2bfloat16_rn((a/(1.f+__expf(-a)))*b);
+    }
+  }
+}
+// Down: four lanes/channel. Accumulate q=0,8 together, then fold q=4
+// into that accumulator, preserving the original eight-lane reduction tree.
+// Route order can change on replay: scatter before the final ordered sum.
+template<int R>
+__device__ __forceinline__ void group_dn(const bf *x, const uint8_t *w, const uint8_t *s,
+    bf *out, const Tile &j, int n) {
+  int lane=threadIdx.x%4;
+  int row=j.expert*5120+n;
+  float a[R][4]={}, tail[R][4]={};
+  #pragma unroll
+  for(int q=lane; q<8;q+=4) {
+    uint4 packed=((const uint4*)w)[row*9+q];
+    float scale=e8m0_scale(s[row*9+q]);
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+      uint32_t wt[4];
+      fp4x8_to_bf16x8(((uint32_t*)&packed)[i],wt);
+      #pragma unroll
+      for(int r=0;r<R;r++) {
+        uint4 v=*((const uint4*)(x+j.slot[r]*288+(q/4)*128+i*32+lane*8));
+        pairbf h=__float2bfloat162_rn(0.f);
+        #pragma unroll
+        for(int k=0;k<4;k++) h=__hfma2(((pairbf*)&v)[k],((pairbf*)wt)[k],h);
+        float2 b=__bfloat1622float2(h);
+        if(q>=4) tail[r][i]=fmaf(b.x+b.y,scale,0.f);
+        else a[r][i]=fmaf(b.x+b.y,scale,a[r][i]);
+      }
+    }
+  }
+  // Spread the last 32 elements over all four lanes. Return each pair
+  // sum to lane zero before applying its scale to preserve the q=0,8 FMA.
+  int last=row*9+8;
+  uint32_t wt[4];
+  fp4x8_to_bf16x8(((const uint32_t*)w)[4*last+lane],wt);
+  float scale=e8m0_scale(s[last]);
+  #pragma unroll
+  for(int r=0;r<R;r++) {
+    uint4 v=*((const uint4*)(x+j.slot[r]*288+256+lane*8));
+    pairbf h=__float2bfloat162_rn(0.f);
+    #pragma unroll
+    for(int k=0;k<4;k++) h=__hfma2(((pairbf*)&v)[k],((pairbf*)wt)[k],h);
+    float2 b=__bfloat1622float2(h);
+    #pragma unroll
+    for(int i=0;i<4;i++) {
+      float z=__shfl_sync(~0u,b.x+b.y,i,4);
+      if(!lane) a[r][i]=fmaf(z,scale,a[r][i]);
+    }
+  }
+  #pragma unroll
+  for(int r=0;r<R;r++)
+    #pragma unroll
+    for(int i=0;i<4;i++) a[r][i]+=tail[r][i];
+  #pragma unroll
+  for(int d=2;d;d>>=1)
+    #pragma unroll
+    for(int r=0;r<R;r++)
+      #pragma unroll
+      for(int i=0;i<4;i++) a[r][i]+=__shfl_down_sync(~0u,a[r][i],d);
+  if(!lane) {
+    #pragma unroll
+    for(int r=0;r<R;r++) out[j.slot[r]*5120+n]=__float2bfloat16_rn((a[r][0]+a[r][2])+(a[r][1]+a[r][3]));
+  }
+}
+
+template<int R, bool GU>
+__device__ __forceinline__ void calc(const bf *x,const uint8_t *w,const uint8_t *s,bf *y,const Tile &j) {
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  if constexpr(GU) group_gu<R>(x,w,s,y,j,i/32);
+  else group_dn<R>(x,w,s,y,j,i/4);
+}
+template<bool GU>
+__global__ void tiled(const bf *x,const uint8_t *w,const uint8_t *s,bf *y,const Tile *jobs,const int *size) {
+  if(blockIdx.y>=*size) return;
+  const Tile &j=jobs[blockIdx.y];
+  switch(j.count) {
+    case 1: calc<1,GU>(x,w,s,y,j); break;
+    case 2: calc<2,GU>(x,w,s,y,j); break;
+  }
+}
+__global__ void combine(const bf *tmp,const float *wt,bf *out) {
+  int i=blockIdx.x*blockDim.x+threadIdx.x;
+  int t=i/5120;
+  float sum=0;
+  #pragma unroll
+  for (int r=0; r<6; r++) {
+    float value = __bfloat162float(tmp[(6*t+r)*5120+i%5120]);
+    float scale = __bfloat162float(__float2bfloat16_rn(wt[6*t+r]));
+    sum += __bfloat162float(__float2bfloat16_rn(value*scale));
+  }
+  out[i]=__float2bfloat16_rn(sum);
+}
+}  // namespace
+
 // x: (T,K) bf16 ; ids/wts: (T,6) ; w13w: [E,2*Nff,K/2] ; w2w: [E,Nout,Nff/2]
 static torch::Tensor moe_rank_decode_fp4(
     torch::Tensor x, torch::Tensor ids, torch::Tensor wts,
@@ -235,6 +430,26 @@ static torch::Tensor moe_rank_decode_fp4(
   auto mid = torch::empty({nsel, Nff}, x.options().dtype(torch::kBFloat16));
   auto y = torch::empty({T, Nout}, x.options().dtype(torch::kBFloat16));
   auto stream = at::cuda::getCurrentCUDAStream();
+  // 384-bin schedule, one thread per route. Keep the old path for the draft,
+  // non-TP8 banks and shapes outside the captured trunk widths.
+  if (topk == 6 && T >= 6 && T <= 96 && w13w.size(0) == 384 &&
+      K == 5120 && Nff == 288 && Nout == 5120 && w13_stride == 2560) {
+    auto buf=torch::empty({1+nsel*(int)(sizeof(Tile)/4)},ids.options().dtype(torch::kInt32));
+    auto tmp=torch::empty({nsel,Nout},x.options());
+    int *sz=buf.data_ptr<int>(); Tile *jobs=(Tile*)(sz+1);
+    // Reuse the Down output buffer (6*T rows): Gate/Up finishes reading
+    // these first T rows on this stream before Down overwrites them.
+    bf *xp = (bf*)tmp.data_ptr();
+    route_tiles<<<1+T, 640, 0, stream>>>(ids.data_ptr<int64_t>(),nsel,sz,jobs,
+        (const uint4*)x.data_ptr(),(uint4*)xp);
+    const int NT=128;
+    tiled<true><<<dim3(288*32/NT,nsel),NT,0,stream>>>(xp,(uint8_t*)w13w.data_ptr(),(uint8_t*)w13s.data_ptr(),(bf*)mid.data_ptr(),jobs,sz);
+    tiled<false><<<dim3(5120*4/NT,nsel),NT,0,stream>>>((bf*)mid.data_ptr(),(uint8_t*)w2w.data_ptr(),(uint8_t*)w2s.data_ptr(),(bf*)tmp.data_ptr(),jobs,sz);
+    combine<<<T*20,256,0,stream>>>((bf*)tmp.data_ptr(),wts.data_ptr<float>(),(bf*)y.data_ptr());
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+    return y;
+  }
+
   constexpr int kWarps = 8;
 #define V41_LAUNCH_GU(NV)                                                      \
   moe_decode_gu_fp4_kernel<NV><<<dim3((unsigned)((Nff + kWarps - 1) / kWarps), \

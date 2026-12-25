@@ -96,15 +96,16 @@ template<int V> __global__ void bias_localbest(const F* __restrict__ logits,cons
             fn|=(sn[k]!=0);
             if(sh[k]&&(!fh||sb[k]>fb||(sb[k]==fb&&si[k]<fi))){fb=sb[k];fi=si[k];fh=true;}
         }
+        if (!b) for (int j = gridDim.x; j < 4; ++j) p[j*2] = p[j*2+1] = 0;
         p[b*2]=fn?NAN:fb;
         p[b*2+1]=(F)(rank*V+fi);
     }
 }
-template<int V,int W> __global__ void globalbest_chain(const F* __restrict__ x,L* __restrict__ y,L* __restrict__ ids,const L* __restrict__ res,int B,int step,int slots){
+template<int V,int W> __global__ void globalbest_chain(const F* __restrict__ x,L* __restrict__ y,L* __restrict__ ids,const L* __restrict__ res,int B,int step,int slots,int stride){
     int b=blockIdx.x;
     F best=-INFINITY;L win=-1;bool bad=false;
     for(int r=0;r<W;r++){
-        F v=x[(r*B+b)*2],id=x[(r*B+b)*2+1];
+        F v=x[(r*stride+b)*2],id=x[(r*stride+b)*2+1];
         bad|=isnan(v)||!(id>=r*V&&id<(r+1)*V&&truncf(id)==id);
         if(win<0||v>best){best=v;win=(L)id;}
     }
@@ -123,11 +124,60 @@ extern "C" int dec_ds_lookup_full(S s,const L*ids,const U*w,U*y,int b,int step){
     cut_d11::lookup_full<<<b,256,0,s>>>(ids,w,y,step);
     return mcGetLastError();
 }
-extern "C" int dec_draft_bias_greedy_chain_tp16(S s,const F*logits,const F*mbias,F*p,F*all,L*greedy_ids,L*ids,const L*res,void*c,Gather gather,int b,int rank,int world,int step,int slots){
+extern "C" int dec_draft_bias_greedy_frame_tp16(S s,const F*logits,const F*mbias,F*p,F*all,L*greedy_ids,L*ids,const L*res,void*c,Gather gather,int b,int rank,int world,int step,int slots){
     if(!logits||!mbias||!p||!all||!greedy_ids||!ids||!res||!c||!gather||b<1||b>32||world!=16||rank<0||rank>=16||step<0||step>=5)return -1;
     cut_d11::bias_localbest<8080><<<b,256,0,s>>>(logits,mbias,p,rank,step);
     int rc=mcGetLastError();if(rc)return rc;
-    rc=gather(p,all,b*2,7,c,s);if(rc)return rc;
-    cut_d11::globalbest_chain<8080,16><<<b,1,0,s>>>(all,greedy_ids,ids,res,b,step,slots);
+    // Minimum 32-byte MCCL frame per rank. Only b pairs participate in argmax.
+    const int stride = b < 4 ? 4 : b;
+    rc=gather(p,all,stride*2,7,c,s);if(rc)return rc;
+    cut_d11::globalbest_chain<8080,16><<<b,1,0,s>>>(all,greedy_ids,ids,res,b,step,slots,stride);
+    return mcGetLastError();
+}
+
+// Adjacent DSpark residual and next pre-norm. Both intermediate BF16
+// roundings and the 256-lane RMS reduction order are part of the contract.
+namespace {
+__global__ void expand_norm(const U* x, const U* residual, const F* post, const F* comb,
+                            U* next, const F* pre, const F* weight, U* out, F eps) {
+    const int row = blockIdx.x, t = threadIdx.x;
+    __shared__ F buf[256];
+    F vals[20], sum = 0;
+    #pragma unroll 4
+    for (int i = 0; i < 20; ++i) {
+        int d = t + i*256, offset = row*20480 + d;
+        F a[4], acc = 0, delta = cv(x[row*5120+d]);
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) a[s] = cv(residual[offset+s*5120]);
+        #pragma unroll
+        for (int g = 0; g < 4; ++g) {
+            F v = 0;
+            #pragma unroll
+            for (int s = 0; s < 4; ++s) v += a[s]*comb[row*16+s*4+g];
+            U h = bf(v + delta*post[row*4+g]);
+            next[offset+g*5120] = h;
+            acc += cv(h)*pre[row*4+g];
+        }
+        vals[i] = cv(bf(acc));
+        sum += vals[i]*vals[i];
+    }
+    buf[t] = sum;
+    __syncthreads();
+    for (int stride = 128; stride; stride >>= 1) {
+        if (t < stride) buf[t] += buf[t+stride];
+        __syncthreads();
+    }
+    F scale = rsqrtf(buf[0]/5120 + eps);
+    #pragma unroll
+    for (int i = 0; i < 20; ++i) {
+        int d = t + i*256;
+        out[row*5120+d] = bf(vals[i]*scale*weight[d]);
+    }
+}
+}
+extern "C" int dec_ds_expand_norm(S stream, const U* x, const U* residual, const F* post,
+    const F* comb, U* next, const F* pre, const F* weight, U* out, int b, F eps) {
+    if (b < 1 || b > 32 || !x || !residual || !post || !comb || !next || !pre || !weight || !out) return -1;
+    expand_norm<<<6*b,256,0,stream>>>(x,residual,post,comb,next,pre,weight,out,eps);
     return mcGetLastError();
 }

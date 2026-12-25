@@ -5,7 +5,7 @@ import os, sys, runpy
 import torch
 
 ABL = os.environ.get('ABL', 'none')
-REPO = '/mnt/data/kw/ljqinfer_dsv41f_tp8'
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, REPO)
 RANK = int(os.environ.get('RANK', '0'))
 

@@ -27,7 +27,7 @@ from server.service import ServiceError, ServiceLayer
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8000
 DEFAULT_ENGINE_URL = "http://127.0.0.1:62001"
-API_KEY = "dummy_key"
+API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
 MODEL_NAME = "ljqinfer-dsv4f-0731"
 MAX_OUTPUT_TOKENS = 16384
 MAX_TOTAL_TOKENS = 1024 * 1024
@@ -44,8 +44,8 @@ async def authorize(authorization: Optional[str] = Header(default=None),
                                                       alias="x-api-key")) -> None:
     """Accept either ``Authorization: Bearer <k>`` or ``x-api-key: <k>``."""
     expected = _expected_key()
-    if expected is None:                      # unset key == open endpoint
-        return
+    if expected is None:
+        raise HTTPException(status_code=503, detail="API authentication not configured")
     supplied = x_api_key
     if not supplied and authorization:
         parts = authorization.split(None, 1)

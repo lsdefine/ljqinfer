@@ -40,15 +40,17 @@ _OUT={}
 
 
 def _out_buf(t,max_rows,device):
-    key=(t,max_rows,device)
+    # Width graphs execute serially. Their temporary score planes can alias.
+    rows = 96 if t <= 96 and max_rows >= 131072 else t
+    key=(rows,max_rows,device)
     buf=_OUT.get(key)
     if buf is None:
-        buf=torch.empty((t,max_rows),device=device,dtype=torch.float32)
+        buf=torch.empty((rows,max_rows),device=device,dtype=torch.float32)
         _OUT[key]=buf
-    return buf
+    return buf[:t]
 
 
-def scores(q,w,pool,table,pos,ratio,max_rows,total_heads=None):
+def scores(q,w,pool,table,pos,ratio,max_rows,total_heads=None,*,live_only=False):
     t,h,d=q.shape
     # A stacked page table [B, pages] means q carries B rows of t//B tokens each,
     # exactly like the paged attention kernel: B is read off the table, never
@@ -63,7 +65,10 @@ def scores(q,w,pool,table,pos,ratio,max_rows,total_heads=None):
     # tail [NL,max_rows); _score writes every row below that bound itself.  So
     # the -inf fill was a capacity-sized write nobody observed.  A persistent
     # buffer also pins the address across graph replays.
-    out=_out_buf(t,max_rows,q.device)
+    # Dense callers own the result and expect masked tails. Only the
+    # bounded paged selector opts into scratch and undefined tails.
+    out=(_out_buf(t,max_rows,q.device) if live_only else
+         torch.full((t,max_rows), -torch.inf, device=q.device, dtype=torch.float32))
     BK=128
     nprog=min(tr.cdiv(max_rows,BK),NPROG)
     _score[(nprog,t)](q,w,pool,table,pos,out,h,d,max_rows,pool.shape[1],ratio,
@@ -89,7 +94,7 @@ def paged_scores(q,w,index_pool,slot,pos,ratio,total_heads,reduce_scores=None):
         w=pa[...,d].permute(1,0,2).reshape(t,world*h)
         reduce_scores=None
     out=scores(q,w,index_pool.data,index_pool.pt.table[slot],pos,ratio,
-               index_pool.pt.row_cap//ratio,total_heads)
+               index_pool.pt.row_cap//ratio,total_heads,live_only=True)
     if reduce_scores is not None:
         reduce_scores(out)
     return out

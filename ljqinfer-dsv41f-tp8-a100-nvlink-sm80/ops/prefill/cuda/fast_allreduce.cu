@@ -1,17 +1,7 @@
-// One-shot NVLink all-reduce for the decode-sized activations.
-//
-// Decode issues ~83 all-reduces per round, each only [6,5120] BF16 = 61KB.  At
-// that size NCCL is pure latency (~35us on this box) because it still runs its
-// ring in two phases.  With eight GPUs on a full NVLink mesh the cheap shape is
-// one shot: every rank publishes its own vector into a peer-visible buffer,
-// ranks handshake once, then every rank reads all eight copies and sums them
-// locally.  Each rank moves 8x more bytes than a ring would, but 8 x 61KB over
-// NVLink is far below the latency floor, so the trade is free.
-//
-// Buffers come from cudaMalloc + cudaIpcGetMemHandle (not the caching
-// allocator, whose blocks are not IPC-exportable at arbitrary offsets).
-// The handshake uses monotonic counters rather than flag resets, so the kernel
-// is safe to capture in a CUDA graph and replay forever.
+// TP8 one-shot NVLink all-reduce. Each source writes seven peers plus
+// itself. After rendezvous all reduction reads are local to the receiver.
+// Inbox addresses are cudaMalloc-backed IPC mappings, not caching allocator
+// offsets. All ranks must call in the same order on one serial stream.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAException.h>
@@ -37,7 +27,7 @@ __device__ __forceinline__ unsigned f2bf(float2 v) {
   return (a & 0xFFFFu) | b;
 }
 
-__global__ void oneshot_ar(const uint4* __restrict__ in, uint4* __restrict__ out,
+__global__ void oneshot_ar(const uint4* in, uint4* out,
                            Ptrs p, int rank, int world, int nvec) {
   const int b = blockIdx.x, nb = gridDim.x;
   __shared__ unsigned sc;
@@ -45,10 +35,22 @@ __global__ void oneshot_ar(const uint4* __restrict__ in, uint4* __restrict__ out
   __syncthreads();
   const unsigned c = sc;
 
-  uint4* mine = p.b[rank];
+  // Eight peers, serial stream. Push one copy into each destination's
+  // local inbox. The next call can start while peers still read this one;
+  // alternate two banks. At c+2 the c+1 rendezvous guarantees all readers
+  // have completed c. Keep block count fixed across calls.
+  constexpr int pitch = (1 << 20) / sizeof(uint4);
+  const int bank = (c & 1) * 8 * pitch;
   const int stride = nb * blockDim.x;
-  for (int i = b * blockDim.x + threadIdx.x; i < nvec; i += stride) mine[i] = in[i];
+  for (int i = b * blockDim.x + threadIdx.x; i < nvec; i += stride) {
+    uint4 u = in[i];
+    #pragma unroll
+    for (int q = 0; q < 8; ++q)
+      p.b[(rank + q) & 7][bank + rank * pitch + i] = u;
+  }
   __threadfence_system();
+  __syncthreads();
+  const uint4* inbox = p.b[rank] + bank;
 
   // One thread per peer: a remote atomic costs ~2us of NVLink round trip, so
   // issuing all eight serially from one thread used to dominate the kernel.
@@ -56,18 +58,20 @@ __global__ void oneshot_ar(const uint4* __restrict__ in, uint4* __restrict__ out
     const int q = threadIdx.x;
     atomicAdd_system(&p.f[q][rank * MAXB + b], 1u);
     volatile unsigned* fp = (volatile unsigned*)&p.f[rank][q * MAXB + b];
-    while (*fp < c) __nanosleep(64);
+    while (int(*fp - c) < 0) __nanosleep(64);
   }
   __syncthreads();
 
   for (int i = b * blockDim.x + threadIdx.x; i < nvec; i += stride) {
     float acc[8];
-    uint4 v = p.b[rank][i];  // rotate: rank0 buffer was an 8-way hot spot
+    uint4 v = inbox[rank * pitch + i];
     float2 a0 = bf2f(v.x), a1 = bf2f(v.y), a2 = bf2f(v.z), a3 = bf2f(v.w);
     acc[0] = a0.x; acc[1] = a0.y; acc[2] = a1.x; acc[3] = a1.y;
     acc[4] = a2.x; acc[5] = a2.y; acc[6] = a3.x; acc[7] = a3.y;
-    for (int q = 1; q < world; ++q) {
-      uint4 u = p.b[(rank + q) % world][i];
+
+    #pragma unroll
+    for (int q = 1; q < 8; ++q) {
+      uint4 u = inbox[((rank + q) & 7) * pitch + i];
       float2 x0 = bf2f(u.x), x1 = bf2f(u.y), x2 = bf2f(u.z), x3 = bf2f(u.w);
       acc[0] += x0.x; acc[1] += x0.y; acc[2] += x1.x; acc[3] += x1.y;
       acc[4] += x2.x; acc[5] += x2.y; acc[6] += x3.x; acc[7] += x3.y;
@@ -115,6 +119,7 @@ void all_reduce(torch::Tensor inp, torch::Tensor out, std::vector<int64_t> bases
   TORCH_CHECK(n % 8 == 0, "numel must be a multiple of eight");
   TORCH_CHECK(out.numel() == n, "shape mismatch");
   const int nvec = (int)(n / 8);
+  TORCH_CHECK(world == 8 && n <= (1<<19), "unsupported TP8 inbox");
   Ptrs p;
   for (int q = 0; q < world; ++q) {
     p.f[q] = (unsigned*)bases[q];

@@ -16,7 +16,7 @@ import os as _os, sys as _sys; _sys.path.insert(0, _os.path.dirname(_os.path.dir
 import json, threading, urllib.request, sys
 
 URL = "http://127.0.0.1:8000/v1/chat/completions"
-HDR = {"Content-Type": "application/json", "Authorization": "Bearer devkey"}
+HDR = {"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]}
 CODE = "XQ-4821"
 WORD = " orbit"
 

@@ -107,7 +107,7 @@ prefill: they run in the replay/decode pass over a fixed 128 rows.
 So an operator is written once and accepted twice:
 
 - encoder regime, layers 0..19, variable rows, eager.  Correctness only:
-  parity against `/data/models/DeepSeek-V4.1-Flash/inference/model.py`.
+  parity against `/path/to/checkpoint/inference/model.py`.
 - CED regime, layers 20..39, exactly 128 rows, graph captured.  Parity plus
   100 bitwise-identical replays and no growth in peak device memory.
 

@@ -89,7 +89,7 @@ class Source:
     """
     def __init__(self, weights, layer, tensors, prepared, *, batch, ratio,
                  score_width, norm_library, gemm_library, eps, borrowed=None,
-                 w8_prepared=None, candidate_rows=None, produce_candidates=False, parallel=None, scratch_pages=1, d12_scratch=None):
+                 w8_prepared=None, candidate_rows=None, produce_candidates=False, parallel=None, scratch_pages=1, d12_scratch=None, fp8_scratch=None):
         world=parallel.world if parallel is not None else 8
         self.h=32//world
         specs = source_resource_specs(batch=batch, ratio=ratio,
@@ -212,6 +212,18 @@ class Source:
                 self.operators['wiq'] = _D12Op(D12Dense(
                     _xp1, _xs1, wiq, t['iq_raw'].view(batch * 6, self.h * 128), _sk,
                     scale=_wiq_s, src_bf16=t['qn'].view(batch * 6, 1280)))
+            elif fp8_scratch is not None and str(wqa.dtype) == 'torch.bfloat16':
+                from ops.decode.c588_fp8_dense import FP8Dense
+                fxp, fxs, qxp, qxs, fpart = fp8_scratch
+                wqa_w = cached['wqa'] if cached else wqa
+                wiq_w = cached['wiq'] if cached else wiq
+                self.operators['wqa'] = _D12Op(FP8Dense(
+                    fxp, fxs, wqa_w, t['qr'].view(batch * 6, 1280), fpart,
+                    src_bf16=None))
+                self.fp8_qn_packed = True
+                self.operators['wiq'] = _D12Op(FP8Dense(
+                    qxp, qxs, wiq_w, t['iq_raw'].view(batch * 6, self.h * 128), fpart,
+                    src_bf16=t['qn'].view(batch * 6, 1280)))
             else:
                 self.operators['wqa'] = (Matmul(t['hidden'], cached['wqa'], t['qr']) if cached
                     else W8Matmul(t['hidden'], wqa, p['wqa_scale'], t['qr']))

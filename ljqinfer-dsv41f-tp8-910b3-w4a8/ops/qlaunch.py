@@ -35,7 +35,7 @@ def _load():
                                  f'{_TN}/include/third_party/op-plugin',
                                  f'{_CANN}/include'],
             extra_cflags=[f'-D_GLIBCXX_USE_CXX11_ABI={abi}',
-                          '-std=c++17', '-O2'],
+                          '-std=c++20', '-DCURRENT_VERSION=V2R14', '-O2'],
             extra_ldflags=[f'-L{_TN}/lib', '-ltorch_npu',
                            f'-Wl,-rpath,{_TN}/lib', '-lffi'],
             build_directory=_BUILD,

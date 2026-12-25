@@ -35,7 +35,7 @@ Keep documentation and tests local; track runtime code and required assets only
 ```text
 Add data-free groupwise INT4 MSE scale optimization
 
-Fixed signed nibble layout and FP16 scales; RTN candidate, clipping search and four least-squares refinements. Layer12 experts 0/127/255, G64/G128: group SSE non-regression, CPU unpack oracle, save/reload checks pass. Synthetic output mean relL2 reduced 10-13 percent versus matched RTN; 382/384 comparisons improved, two G64 hybrid regressions retained. Peak Torch reserve 742 MiB. Local evidence: /mnt/data2/kw/glm53_int4_datafree_v1/report.json; tests/probe_datafree.py untracked by policy. No full-model or production-kernel validation.
+Fixed signed nibble layout and FP16 scales; RTN candidate, clipping search and four least-squares refinements. Layer12 experts 0/127/255, G64/G128: group SSE non-regression, CPU unpack oracle, save/reload checks pass. Synthetic output mean relL2 reduced 10-13 percent versus matched RTN; 382/384 comparisons improved, two G64 hybrid regressions retained. Peak Torch reserve 742 MiB. Local evidence: $GLM53_REPORT.json; tests/probe_datafree.py untracked by policy. No full-model or production-kernel validation.
 ```
 
 ---
@@ -161,7 +161,7 @@ Limits: no full-model/text validation, no 12K independent full-block oracle; per
 ```text
 prefill: use fixed dense MLA path and propagate allocation failures
 
-Remove online paged fallback and memory/shape dispatch from native half prefill. Keep fixed 1024-query dense chunks. Validated layer12 TP8 INT4/FP8: fresh/permuted KV, 12K tail64 oracle, verify6 graph, explicit allocator-cap OOM; two benchmark runs. Reproduction archive: /mnt/data2/kw/glm53_layer12_tp8/fast_only_reproduction.tar.gz.
+Remove online paged fallback and memory/shape dispatch from native half prefill. Keep fixed 1024-query dense chunks. Validated layer12 TP8 INT4/FP8: fresh/permuted KV, 12K tail64 oracle, verify6 graph, explicit allocator-cap OOM; two benchmark runs. Reproduction archive: $GLM53_LAYER_CACHE/fast_only_reproduction.tar.gz.
 ```
 
 ---
@@ -289,7 +289,7 @@ Reference: dsv41f_eptp8 3659e84 normalization fusion. Retain PyTorch square/mean
 
 12K history0 TP8 real weights eager forward: 3.188s to 3.091s; restored baseline 3.190s. Eight ranks bitwise-equal final logits; four micro shapes including Q8 strided input exact vs old expression, FP64 relative error <6e-6. No Graph, MoE/MLA main kernel, capacity or production constant changes. <=2s target not met; no whole-service latency claim.
 
-Evidence: /mnt/data2/kw/glm53_int4_tp8/service_audit/{rmsexact12k_rank*.jsonl,rms_landed_micro.log}; reproduction rmsexact_prefill_audit.py and rms_landed_micro.py.
+Evidence: $GLM53_INT4/service_audit/{rmsexact12k_rank*.jsonl,rms_landed_micro.log}; reproduction rmsexact_prefill_audit.py and rms_landed_micro.py.
 ```
 
 ---
@@ -385,7 +385,7 @@ TP8 production-entry graphs, profiling off, 12 prompts x 384 output tokens: weig
 
 Regression PASS: 165 RMS shape/stride cases plus unaligned offsets and graph mutation; 44 MoE cases; 6 sparse cases with graph metadata/page-table mutation.
 
-40ms target NOT met. Sparse-hole microbenchmarks can regress. Long-context performance and HTTP not revalidated; HTTP remains stopped. Evidence: /mnt/data2/kw/glm53_int4_tp8/service_audit/decode40/integration_summary.json, regressions.json and integrated/. No universal latency claim.
+40ms target NOT met. Sparse-hole microbenchmarks can regress. Long-context performance and HTTP not revalidated; HTTP remains stopped. Evidence: $GLM53_INT4/service_audit/decode40/integration_summary.json, regressions.json and integrated/. No universal latency claim.
 ```
 
 ---
@@ -485,7 +485,7 @@ Same-payload RPC B1/B2/B3/B4 mean decode tok/s: 70.500/58.259/45.108/35.798 -> 7
 
 Leaf TopK 50 oracle cases and dynamic scores through 1M pass. 1M full-model memory/performance NOT tested. Prefix-cache lease integration withdrawn after cold/warm mismatch; prior cache behavior retained.
 
-Evidence: /mnt/data2/kw/glm53_int4_tp8/service_audit/rectify; local untracked report: reports/context_bucket_rectification.md (repository policy excludes Markdown).
+Evidence: $GLM53_INT4/service_audit/rectify; local untracked report: reports/context_bucket_rectification.md (repository policy excludes Markdown).
 ```
 
 ---

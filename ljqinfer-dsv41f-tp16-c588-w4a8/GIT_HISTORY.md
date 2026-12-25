@@ -1254,7 +1254,7 @@ Summary:
   Reuse already-packed pair weights (wq_a+wkv, s_w1+s_w3) for all T when
   present in self.packs (0 extra VRAM).
 
-Verified on pm-76280002 (16x C588, scripts/serve.sh, API_KEY=devkey):
+Verified on pm-76280002 (16x C588, scripts/serve.sh, authentication configured):
 - Short prefill cold (pre=14):       278.0 ms -> 145.9 ms (-132.1 ms, -47.5%, 1.91x)
 - Short prefill hot suffix (pre=4):  264.6 ms -> 147.2 ms (-117.4 ms, -44.4%, 1.80x)
 - Short prefill (pre=17..27):       ~278.0 ms -> 139.8~151.5 ms (~1.9x)
@@ -2549,4 +2549,439 @@ C588 TP16: new 3-stream test checks exact sums, stable addresses, constant alloc
 Preserve TP16 reduction geometry on every capture stream
 
 The leak came from variable prefill lengths, not fixed decode graphs. Preallocate three equal 80 MiB buffers so capture order cannot introduce extra collectives. TP16 hardware test verifies the native call sizes up to 8193 rows, one call for B32-equivalent hidden, exact results and constant live storage.
+```
+
+---
+
+```text
+Benchmark packed E2M1 expert projections against r23 on C588
+
+Retain FP4 codes in two K16 planes with K32 E8M0 scales. Compare I8, BF16 and constrained F16 against independent CPU projections. xcore1088 lacks direct K32 I8 builtin. Paired 1017 and W4A8 1214 layer 20 expert 0 half-shards, 48 rotating banks, MACA 3.10. Two runs of 48 cases x 21 samples x 48 launches passed; BF16 relative L2 <= 3.5e-8. W13+W2 summed medians at 1/6 tasks BF16 23.46/72.52 us vs W4 22.33/46.05 us. Excludes act quantization, routing, fusion, communication and service overhead.
+```
+
+---
+
+```text
+Vectorize scaled E2M1 lookup and match W4 split in projection tests
+
+Exact exponent offsets for 113..127; high-byte F16 LUT and two adjacent tiles per 128-bit load. Matched low-task split (8/3) and 4/2 above two tasks. C588 MACA 3.10, 48 banks, forward/reverse/reverse/forward x 21 samples. All 256 cases passed, max relL2 7.8e-8; synthetic 113..127 max 2.8e-7, 112/128 rejected. Mean W13 + W2 medians for 1/6/12 tasks: W4 19.51/47.95/87.63 us vs FP4 21.87/58.60/98.14 us. Faster than BF16 but not at W4 parity; no serving changes.
+```
+
+---
+
+```text
+C588: add opt-in FP4 routed decode with per-K32 FP8 and shared routing
+
+TP2 slice packer rejects out-of-range scales. Use register half MMA and two wider tiles for m>48. Keep existing W4 entry. No model dispatch or prefill switch yet.
+
+0002 default stream, L20 expert 0 replicated, seeds 73..75 x 10: W4 bitwise vs 5816eb3, both FP8 boundaries exact against rounded inputs. CPU full local relative L2 max 2.105e-4 (one crossing over initial 2e-4; stage gates 2e-4, composed 1e-3). Not an end-to-end benchmark.
+```
+
+---
+
+```text
+C588: separate FP4 prefill M16 bucket scheduler and buffers from Q6 decode
+
+Reuse packed TP2 expert bank and MMA primitives only. Default stream 0002 CPU sample checks: 1..4096 including no-hit and concentrated, max rel L2 8.11e-5. Decode seed 74 bitwise W4 vs 5816eb3. No full model test.
+```
+
+---
+
+```text
+C588: load E4M3/E2M1 originals alongside Ascend W4A8, retain FP4 expert codes
+
+Validate CPU dequantization, TP16 scale boundaries and Engram. Sparse original layout on 16 dies: graph capture, vision warmup, Q6 B1/B4 and 8192-token prefill. Not a quality or speed baseline.
+```
+
+---
+
+```text
+C588: land v6 zero-error Decode MoE FP4 kernel and verify full dual-format engine
+
+- Replace FP4 decode GEMM in ops/csrc/routed_fp4.h and ops/csrc/r23_ordinal.cpp with v6 exact FP4xBF16 kernel (bit-exact vs FP32 ref, relL2<=3.5e-5).
+- Rebuild all 26 native .so modules via scripts/build.sh (build/native.sha256 verified).
+- Leaf tests pass: check_original_layout.py, check_fp4_prefill.py (7/7, relL2<=8.1e-5), check_fp4.py (10/10, B1 30.8us vs W4A8 37.5us, real18 99.0us vs W4A8 107.7us).
+- Full 16-Die end-to-end serve.sh verification passed for both Ascend W4A8 (1214-w4a8) and Original FP8/FP4 format (build/lab/sparse):
+  * Boot free mem: ORIG 12.97GB/die vs W4A8 11.92GB/die
+  * Decode B1: ORIG 16.05ms/round vs W4A8 22.18ms/round (W4A8 real chat B1 182.6 decode_tps)
+  * Prefill: ORIG 5K 8759 tok/s, 11K 11476 tok/s, 23K 12599 tok/s vs W4A8 4873 / 8805 / 13731 tok/s
+```
+
+---
+
+```text
+C588: include optimized Prefill FP4 MoE kernel (ep16_fp4_prefill.cpp) and check_fp4 benchmark updates
+
+Verified via scripts/build.sh, check_fp4_prefill.py (7/7 pass, relL2<=8.1e-5), check_fp4.py (10/10 pass), and full 16-Die end-to-end serve.sh runs.
+```
+
+---
+
+```text
+C588: eliminate FP8 silent fallbacks across decode/prefill and enforce FP8Dense
+
+- ops/prefill/host_engram_half.cpp + host_engram.py: add C++ E4M3FN LUT + E8M0 shift path and remove PyTorch CPU silent fallback.
+- ops/csrc/c588_host.cpp + model/decode_engram.py: add C++ FP8 E8M0 row gather/copy and remove pure-Python loop fallback.
+- ops/csrc/fp8_dense.cpp + ops/decode/c588_fp8_dense.py: add FP8Dense supporting arbitrary N and K%16==0 (pad64), verified on GPU0 across 13 shapes (min cos >= 0.99958).
+- model/decode.py + model/decode_source.py: remove all can_use() silent BF16 fallbacks, C588_DECODE_FP8 toggle, and dead batch<=32 branches; enforce FP8Dense across all decode dense projections (including kv_a, q_a/q_b, woa/wob, shared_up/down, engram proj).
+- Verified on 0002 16-Die (build/lab/sparse_bal): B1=17.41ms, B4=22.42ms (-1.26ms), B32=81.57ms (-4.26ms), Prefill 16K/32K/64K TTFT=1.857s/2.888s/4.734s; check_original_layout.py PASS; native.sha256 OK.
+```
+
+---
+
+```text
+C588: optimize small-K FP8 packing and release dense cache
+```
+
+---
+
+```text
+C588: restore W4A8 HC pack tile stride in dual-format decode
+
+Both INT8 pack kernels expect ceil(6*batch/16) as the K-block stride. Passing the row count instead overran XP and triggered fork15_xp ATU faults on 16 ranks. Restore the main launcher; no change to FP8. Native manifest verified; C588 16-rank 1214 W4A8 reached ENGINE_READY after fix. No timing claim.
+```
+
+---
+
+```text
+perf(c588): retile FP8 decode projections for six rows per slot
+
+Add three WN2 shapes and select by projection and batch, keeping split-K reductions unchanged. C588 fast.CLmryu six-op graph A/B, 3 seeds byte-identical. B4 94.1->90.6 us, B12 148.75->122.74, B16 150.12->126.33, B24 160.77->144.28, B32 162.36->159.54. Pack/lifetime test and 16-rank sparse_bal capture/replay/close passed all 8 buckets; not full-model latency.
+```
+
+---
+
+```text
+perf(c588): pair FP4 decode and size large prefill grids for EP8
+
+Use scaled_half_pair in 64-row tiles only. Account for 1/8 local hits plus per-expert tail tiles. Single-die fast.CLmryu, repeated expert and randomized routing; two seeds M4096 -2.0 to -3.3%, M8192 -1.6 to -1.8%, M12288 -5%. Bitwise output parity including dispatch boundaries and all-local cases. No end-to-end speed claim.
+```
+
+---
+
+```text
+perf(c588): specialize small FP8 QAKV and shared-route projections, simplify activation scaling
+
+Use fixed K=5120 tiles without changing wave accumulation or eight-way QAKV split reduction. Broadcast max from four wave leaders with one barrier and specialize K=4096 pack. Extend packing and lifetime checks.
+
+Single die on 0002, three.u2QXk0 vs 48eea74. Six projections x eight decode sizes bitwise equal, check_fp8_dense.py PASS. Six-op graph B1/2/4 74.72/76.96/91.04 -> 65.94/67.99/80.53 us. No material B32 gain. K4096 pack -6.3 to -9.5% B1/4/32. No engine-level speed claim.
+```
+
+---
+
+```text
+perf(c588): specialize small decode FP8 WOA and split WQB projections
+
+Share the existing four-wave small kernel with K4096 WOA (M<=64) and K1280 WQB (M<=16). Retain the 8-way split and reduction order. Compile out wave tail checks for full tiles; only wave 0 takes the fifth WQB block. No prefill, routed or weight format changes.
+
+0002 vs c4d38c1, build/lab/tile.Z3dcnM: eight batch sizes bitwise equal in six-projection graph; B1 65.39->59.10 us, B4 80.39->75.65. Real 1214 16-die temperature=1 65536 cached + 64, ABBA same process on successive steps: rank0 target verify GPU median of block means B1 14.153->13.855 ms (196/268 wins), B4 18.942->18.638 (147/218). Not full-step gains: cross-restart service timing noisy, no consistent wall improvement. Four API cases incl 15023-token retrieval passed.
+```
+
+---
+
+```text
+C588: fuse shared SwiGLU into packed FP8 down input during decode
+
+Keep the BF16 rounding boundary, write padded FP16 tiles directly and set
+unit scales for bounded activations. Use a compile-time specialization and
+select the destination once at construction. No change to prefill or to
+expert selection. The other format keeps BF16 output.
+
+0002 build/lab/sd.hStWaN vs d672bbc: byte-exact IDs, scores, tiles,
+scales and down output on all 8 tested shapes M=6..192, K=144; route to
+down B1 11.539->9.002us and B4 12.934->10.429us. Real 1214 temperature=1
+65536 hit +64, same-process successive-step ABBA graphs on 16 dies:
+B1 verify 13.801->13.690ms, paired median saving 0.114ms (212/281);
+B4 18.125->18.011ms, saving 0.111ms (105/137). Not whole-step deltas.
+Restored uninstrumented worker, arithmetic, Paris and 15023-token lookup OK.
+Host step medians B1 16.583ms (4 runs), B4 21.679ms (3 >=95% full);
+both B32 requests mixed widths, no full-width claim.
+```
+
+---
+
+```text
+C588: stage B32 FP8 WN2 projection tiles behind one barrier
+
+Specialize the 192-row QAKV, WQB, WOA and shared gate/route BF16
+projections with fixed N,K and 4/4/2/3 M tiles. Keep wave sum and
+scale order. No scheduling, expert, weight format or W4 changes.
+
+0002 build/lab/full.QZ5nlX: packed and output bytes match fd6e116
+at eight batch sizes plus two extra B32 seeds. C588 16-die paired
+full B32 verify (min start >=65536): old 54.681 new 54.402 ms,
+median paired saving 0.283 ms, 64/75 ABBA blocks faster.
+Uninstrumented 65536 cached +64, t=1, >=90 fully B32 steps per
+probe: old 64.362 ms (4 probes,424 steps), new 64.545 ms (5,530).
+No demonstrated whole-step gain. QA including long retrieval passed.
+```
+
+---
+
+```text
+C588: share one mount and worker lifecycle for W4A8 and native FP8/FP4
+
+After fast-forwarding the 16 native-format commits, isolate W4 bank
+packing, ordinal reorder and QuaRot in the release adapter. Keep native
+aliases and identity rotation in the original adapter. Share shard
+readers, layer traversal, draft banks, Engram and KV/prefill setup.
+Reject missing/ambiguous indexes; never retry using another format.
+Derive tokenizer from MODEL_ROOT and allow an independent public ID
+via LJQINFER_MODEL_NAME without changing the existing default.
+
+0002: clean build (27 libraries verified); original layout and index
+selection tests passed. Same build, 16 dies, sequential 1214 originals
+and W4A8. Loopback /v1/models and chat returned the configured IDs,
+391, Paris and correct 9023-token retrieval on both. Functional check
+only; no new performance claim. Both workers shut down after QA.
+```
+
+---
+
+```text
+C588: reuse restored KV pages across slots and streamline FP4 prefill
+
+Keep ownership in the ordinary sorted free list. The scheduler may skip
+only a consecutive prefix of identical physical pages from an earlier
+TP restore. Rank zero compares cache identity, immutable backing entry
+and absolute end, not token count alone; send the skip alongside hit.
+Allocate on every rank as before. Reallocation consumes old tags; exclude
+partial pages and the replay window. No extra KV reservation, pinning,
+shared mutable slots, or assumptions about model weight format. Reuse
+relies on the existing lockstep allocation/release protocol. Use the
+producer-stream wait in NativeDecode.begin instead of a host fence.
+
+Native FP4 path only: fuse local expert counting into input conversion,
+skip unassigned rows, scan 48 counts in a wave, specialize tail heights
+and emit quantized gate output directly into down-projection layout.
+Keep the routed ABI. No W4 kernel or decode arithmetic changes.
+
+0002 / MACA 3.10 / 16 dies / 1214, opt45 A3 (facf094) vs B1 (combined),
+medians in ms. Synthetic requests through real workers, not production:
+- Twelve consecutive 65536 hits, varying suffix. First load 36.84 ->
+  36.32; remaining eleven 26.900 -> 2.237, TTFT 231.725 -> 201.344.
+  All twelve TTFT 231.29 -> 202.57. No benefit assumed on a page miss.
+- Model prefill 2048 (4) 199.464 -> 191.350; 8192 (5) 441.422 -> 431.609;
+  65536 (1) 3190.3 -> 3128.0. Independent A1 baseline 197.512/444.692/
+  3290.3. Do not extrapolate the isolated kernel gain to the engine.
+- Long 65536+64 hit, sampled decode, per-request median tok/s B1/B4/B32
+  363.89/264.28/74.11 -> 366.24/265.24/73.98. Full B32 steps 169 -> 168,
+  accepted/step 4.90 -> 4.91; host 60.001 -> 59.765, wall 79.644 ->
+  80.013 and control 1.655 -> 1.844. No meaningful decode speedup.
+- Same candidate W4A8 W1: repeated load 2.468, long B32 170 full steps,
+  4.89 accepted/step, 79.401 wall, 73.91 tok/s per request. First 3
+  prefill times 18/22/15 seconds; cold startup remains a separate issue.
+- A3/B1/W1 118/108/118 records plus nine checks each including 9023-token
+  retrieval. With build/pydeps: candidate 12 unittest passes including
+  byte comparisons across branches, partial hits, slot and cache reuse;
+  same four existing module import errors as baseline (ops.maca_collective
+  and ops.prefill.moe_units). No claim of full-suite pass.
+- P1 stable edges/extra/boundary: 396 paired samples, bitwise FP32 parity,
+  median time reduction 9.95%, 396 wins. Simplified build 51911d88 has
+  identical .mc_fatbin and .text to measured p1b.so.
+- Of the first 27 greedy comparisons, only p4112 differed (A1/A3
+  Overview vs B1 Identify). No resident reuse at hit=2. Cap lookup at 2
+  in isolated probes. P1: 3840 local pre-reduction FP32 comparisons on
+  the same inputs (16 ranks, M=16/128/4096), no bit mismatch. ABBA x4
+  switching the library: both produce multiple answers. R1: facf094
+  with only the same lookup cap produces Analyze 18/20 and Sample 2/20.
+  Baseline drift is real but does not prove the exact cause here or
+  establish full-model equivalence. Keep out of production.
+```
+
+---
+
+```text
+C588: copy verified live prefix runs locally and simplify admission
+
+Use the existing cache/backing/end tags on rank 0 to plan up to one
+contiguous device-local copy after the free-page hit. Broadcast offsets
+alongside the hit count. All ranks allocate in lockstep and retain private
+pages. No refcounts, reservations or changes to the replay/window tail.
+QueueStrategy owns its validated token copy. Carry its clipped generation
+limit to admission, avoid redundant prompt scans/list copies and the FIFO
+lookahead when even a miss fits. Pack counted Gloo header fields at once.
+
+0002 TP16 1214 opt46 sequential A1 a4be9de / B1 FP8+FP4 / W1 W4A8.
+Per-request medians ms, one process run each, no isolated attribution.
+- 8K prompt, hit 2, one chunk x6: encoder 360.16/359.47/373.20, CED
+  59.67/59.22/70.21, model prefill 433.01/430.61/456.54. No kernel change.
+- 64K prefix +64 temp1 full MTP+verify wall step B1 16.018/15.951/15.454,
+  B4 21.961/21.780/21.550. Two B32 bursts x1024 output each lane, all 64:
+  wall 78.421/74.521/78.165, model host 59.891/59.997/59.073, control
+  1.840/.972/1.093, prefill stall 16.154/13.233/17.167. FP8 >=95% steps at
+  B32 (64 vs 63 rows), wall minus stall 62.319 -> 61.541; accepted 4.913.
+- FP8 first B32 after B4: restore 23.942 -> 3.202, repeated B32 already
+  resident 2.396 -> 2.818. First 128K B4 restore 58.88 -> 3.402. Not
+  representative of unrelated prompts. Mixed burst TTFT includes queue.
+- 97 completions and 9 chat checks passed per run. 3/9 greedy short outputs
+  differed A/B (8K, hit=2; no page copy). Cause unresolved; not a quality
+  or deterministic parity claim. Development only. 13 targeted tests pass;
+  disabling the copy in a test module trips the byte comparator.
+```
+
+---
+
+```text
+C588: share one prebound CED128 plan across both 1214 formats
+
+Replace per-layer CED graph capture with fixed work buffers, prebound
+operator arguments and reusable GEMM plans on the serialized Past lane.
+Read position, history and slot windows per call. Keep FP32 reductions,
+the existing routed expert paths and owned output tensors. Validate the
+source20 geometry and reuse packed projections from decode for scaled
+W8 and expanded BF16 weights. Release plans at lane close. No alternative
+CED path, native library, scheduler or routing change.
+
+0002, MACA 3.10 TP16, real 1214 weights, baseline fd67d1f. Reproduction
+in ~/work/opt48: pair.sh PB / PW2 (FP8+FP4 / W4A8), bench.py, archived
+ref and cand. Same inputs, alternating slots at 31/128/512/513/8193/
+65600/131136. All-rank byte checks on logits, hidden features, window
+writes and retained outputs: 0 differing cases in either format; mutated
+logit caught. Median of per-length max-rank timing medians (ms):
+56.54 -> 28.24 FP8+FP4, 59.12 -> 29.58 W4A8.
+
+Full server: session.sh A B B2 A2 (separate runs AB then BA), w4.sh W
+(candidate compatibility only). 97 completions + 9 chat checks per run;
+13 admission/resident/cold tests passed. Pooled FP8+FP4 request medians,
+ms; 64K/128K prefix hits +64 tokens, temperature 1; TTFT includes queue.
+             CED             model prefill       TTFT
+8K hit=2     60.52->29.21    436.31->401.10      449.34->414.03
+64K B1       62.75->30.51    152.16->117.04      180.23->146.67
+64K B4       62.87->30.27    150.58->115.92      470.09->409.03
+64K B32      63.11->30.29    149.90->114.71     3175.20->2631.79
+128K B4      62.33->30.05    157.65->120.06      640.95->565.96
+Wall minus prefill stalls per decode step at 64K B1/B4/B32:
+16.05->15.99 / 20.42->20.36 / 61.52->61.69. No decode speedup claim.
+Synthetic repeated prefixes, not a production traffic estimate.
+
+Greedy 4-token probes: A/B agree, B2 differs from A2 on 3/9 (8K, hit=2).
+The same outputs occurred in prior opt46/B1 before this change; source
+of cross-start variation unresolved. CED parity does not establish full
+engine determinism or quality. Development only, not deployed.
+```
+
+---
+
+```text
+C588: keep TP16 encoder token ownership across ragged attention and MoE
+
+64K cache + 6401 was paying for replicated work despite being one token
+away from a fast length. Replace output slices and divisible-only dispatch
+with a single ownership contract. Each rank owns ceil(live/world) rows,
+with invalid lanes only at the end. Use the same local/gather/scatter
+helpers for embeddings, HC, attention, compressor, gate and expert output.
+Trim gathered Q/KV before RoPE and sequence state, never extend the actual
+prompt, cache position or carry. Stripe over columns of the residual owners
+when exceeding expert capacity, borrowing columns to avoid a tiny terminal
+stripe. No dummy expert tokens, runtime switches or second encoder.
+
+0002, a667da5 vs staged code (~/work/rows51/checked.sha256), 16 dies.
+CPU: all 12288 tiled lengths 4097..16384 and 64 transport cases, including
+poisoned slack. P and PW2: same-process baseline twice then candidate, 26
+suffixes/format including all residues, real cold replay of 128 rows at 64K.
+Compared logits, hidden, retained tails, 40 window states and source carry;
+injected a bad logit to test detection. +6554 encoder calls in BOTH formats:
+sum/ep_sum/scatter/logits 20/40/3/108 -> 0/0/63/137. Not bit equivalent:
+A/A exact states 25/26 native, 26/26 W4A8. A/B exact 2/26 each, finite
+logits, worst cos .968742/.985547, argmax matches 26/26 and 25/26. PWM
+reproduced W4A8 +3978 '03' vs '79' (baseline margin .00190; cos .999795).
+S shadow +6554: gathered local Q/KV exact, FP32 reduction max abs 4.77e-7,
+compressor relative L2 <=6.45e-7, router IDs can differ near ties; tiled
+FFN relative L2 <=3.56e-4. MC all-reduce substitution alone did not remove
+drift. PM/PWM: both implementations retrieved all 6 injected colors per
+format in 64K + 3978..16255. Not a broad task accuracy evaluation.
+
+Native FP8/FP4 1214, A/B1/A2/B2, 110 requests each incl. seeds and warmups.
+Medians ms at verified hits; n=10/arm per serial case. 64K +6554 encoder
+359.80->319.26, model prefill 404.45->362.95, TTFT 434.03->395.87.
++6400/+6401 encoder 290.20/351.22 -> 291.97/310.27: gap 61.02->18.30,
+not flat. TTFT +6401 -9.8%, +8191 -7.4%, +16255 -11.7%; +129 +4.9%,
++8192 +1.5%, +16257 +0.7%. 32K +3201 -6.2%, 128K +12803 -9.1%.
+Four-way +6554, 32 requests/arm: median TTFT 1188->1108; prefill stall
+441->406 ms, accepted 210->210, decode steps 45->44, wall/step 31.24->34.95
+ms, model step 20.35->20.40 ms, decode 145.4->149.9 tok/s (sampling;
+no decode speed claim). Logs and harness: ~/work/rows51/result51.txt,
+bench.py, shadow.py, margin.py, test.py. No production rollout.
+```
+
+---
+
+```text
+C588: fuse six DSpark HC transitions and frame TP16 token selection
+
+Keep the first collapse, then emit both the BF16 residual and the
+next normalized activation in a single CTA per Q6 row. Preserve both
+BF16 roundings, 256-thread sum tree and -ffp-contract=off. No extra
+streams, runtime switches or Past/commit changes. Send at least four
+(score,id) pairs per rank per Markov step, zero-fill the spare pairs,
+index by the physical stride, never the padding. Rename the entry so
+old buffer owners cannot accidentally use the wider gather.
+
+0002, MACA 3.10, TP16, 1214 FP8/FP4, chunk 16384. Repro under
+~/work/dec52: hc54/report54.py on W, whole54/steps54.py on F,
+ship54/{unit.sh,abi.sh,run.sh,second54.sh}. Startup probes are NOT
+part of the single-graph path. DSpark IDs equal on 520 live states x
+16 ranks, original vs fused vs overlap. Repeated graph times depend on
+order; first B1 host spread 277us vs graph duration spread 285us.
+Reject HC side stream: full-cycle paired median regressions 307/502us
+at long B1/B4. HC expand+norm graph microtest B1 ~35->13us per pair;
+BF16 residual and output exact B1/2/4/8/16/32 x four scales. TP16 leaf
+ABI checks all ranks incl. padded B2, guard zones, ties, NaN, rank edges.
+
+F: same-process graph ABBA, one replay per real step, no GPU events.
+Ten requests at 65536 confirmed hits + 6554 new, T=1. Stable live slots,
+consecutive positions and plan counters, rank 0 begin incl. sync/D2H,
+cycle to next step incl. control; medians of per-arm block means (ms).
+B1 77 blocks: begin 2.3636->2.0146, cycle 15.9505->15.5899; paired
+median gain 0.3833 (62 wins). 844->829 outputs/154 steps, 339.4->341.1
+tok/s. B4 45 blocks: begin 2.8103->2.6787, cycle 20.5787->20.4612;
+paired gain 0.1697 (35 wins). 2141->2142 outputs/90 steps, aggregate
+1147.3->1162.2 tok/s. Different sampled steps, not an acceptance claim.
+Short B8 cycle gain 0.112ms (15/27), short B6 loss 0.811ms (5 blocks);
+not a blanket throughput improvement. No production rollout.
+
+Final single path: S FP8/FP4 and P W4A8 each 64/64 successful requests
+with mixed lengths, returning to a 64K prefix after 32-way concurrency;
+10558/10140 generated tokens respectively. Both mapped the tested
+libdraft13.so (d408b9fca20e) on 16 ranks. Functional smoke, not a quality
+benchmark. No experimental replay, timing or graph selection in tree.
+```
+
+---
+
+```text
+C588: publish TP16 scheduler headers through one acknowledged host page
+
+Bind one header exchange at startup. The scheduler retains the same CPU
+header, operation order and payload broadcasts; Gloo still carries tensors.
+Keep transport lifetime in strategy, not in model. Drop the retired step
+control and install hook. Use existing host gather and native library.
+No tuning flags, fallback, profiling or alternate model path.
+
+Linux x86 single node: anonymous tmpfs mapping shared via FileStore and
+/proc. Release/acquire tickets separate publication from per-rank copy
+completion. Never reuse the slot before all 15 readers acknowledge. Spin
+briefly then futex wait. Idle followers check owner identity on timeout;
+missing reader fails the next publication instead of overwriting a frame.
+Rebuild libc588_host.so and refresh build/native.sha256 with this change.
+
+0002 dev, FP8+FP4, 64K cached + 6554 new prompt tokens. Instrumented
+same-engine Gloo vs page ABBA/BAAB; all 16 ranks agreed on 2142 steps,
+8045 row receipts incl short and mixed traffic. Time between consecutive
+last-rank finishes, same slots, full batches, steady long window; exclude
+blocks overlapping sampled major faults. Paired median savings (descriptive
+95% block bootstrap intervals, not independent runs):
+ B1 249 us [222,317], 38/45 wins, 540 vs 540 committed tokens
+ B4 184 us [99,256], 64/87 wins, 4174 vs 4175 committed tokens
+Rejected a separate seqpacket prototype (B4 regression ~174 us).
+
+Pure engine F/W4A8 runs: 76/76 each, actual B32, 65534-prefix reuse,
+cancel then 12 requests with 8192 uncached tokens. Verified candidate
+host library 9cbb1523316a mapped on 16 ranks per format. F vs separate
+6745ec0 run: both 576 outputs /183 steps /381 accepted on that 8K set;
+median control 271->75 us, wall/step 15.923->15.503 ms. Not a production
+throughput or quality claim. CPU tests: ordering, delayed reader, missing
+ack and owner loss. After engine runs, drain a pending STOP on timeout vs
+close race; exercised forced race and repeated IPC tests on final code.
 ```

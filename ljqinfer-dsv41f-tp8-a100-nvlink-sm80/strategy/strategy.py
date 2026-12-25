@@ -68,6 +68,10 @@ class QueryMetrics:
         return self.input_tokens / s if s > 0 else 0.0
 
 
+class PromptTokens(tuple):
+    """Python ints already materialized from the TP int32 broadcast."""
+
+
 class Strategy:
     def __init__(self, model, cold_kv=None, *, namespace, rank=0, world=1,
                  device=None, ctrl=None, cold=None):
@@ -87,10 +91,13 @@ class Strategy:
             if cold_kv.fields != {f.key: f for f in fields_for(model.past)}:
                 raise ValueError('cache layout mismatch')
 
-    def open(self, input_ids, *, cancel=None):
-        tokens = tuple(int(t) for t in input_ids)
+    def open(self, input_ids, *, cancel=None, cache_keys=None, bind_images=None):
+        tokens = input_ids if isinstance(input_ids, PromptTokens) else tuple(map(int, input_ids))
         if not tokens or len(tokens) > self.model.past.row_cap:
             raise ValueError('input length must be 1..row_cap')
+        keys = tokens if cache_keys is None else tuple(cache_keys)
+        if len(keys) != len(tokens):
+            raise ValueError('cache length mismatch')
         metrics = QueryMetrics(input_tokens=len(tokens))
         opened_at = perf_counter()
         with self.lock:
@@ -102,23 +109,14 @@ class Strategy:
             slot = pool.alloc()
             lease = None
             try:
-                replayed = 0
+                replayed = hit = 0
                 if self.cold:
                     mark = perf_counter()
                     if self.cold_kv is not None:
-                        lease = self.cold_kv.lookup(tokens, namespace=self.namespace)
-                        keep = max(0, lease.token_count - pool.ring)
-                    else:
-                        keep = 0
-                    if lease is not None and keep < lease.token_count:
-                        # KV inside the sliding window is reduced element by
-                        # element, so it must come from this pass with a single
-                        # layout: a restored window reduces in another order and
-                        # the 1-ulp bf16 drift is amplified by 40 layers into
-                        # different greedy tokens. Older tokens only take part
-                        # in compressed form, which is layout independent.
-                        lease.close()
-                        lease = self.cold_kv.lookup(tokens[:keep], namespace=self.namespace)
+                        # Recompute the sliding window with this pass's reduction
+                        # layout. A 1-ulp BF16 drift can change greedy tokens.
+                        lease = self.cold_kv.lookup(keys, namespace=self.namespace,
+                                                    trim_tail=pool.ring)
                     metrics.cache_lookup_seconds += perf_counter() - mark
                     mark = perf_counter()
                     # Followers hold no lease, so the hit length comes back
@@ -126,13 +124,23 @@ class Strategy:
                     hit = restore_prefix_tp(
                         self.cold_kv, pool, slot, lease, rank=self.rank,
                         world=self.world, device=self.device, group=self.ctrl)
-                    if hit:
-                        replayed = self.model.replay_prefix(
-                            slot, tokens[:hit], cancel=cancel)
+                if bind_images is not None:
+                    # Restore has agreed on hit across TP. Include the Engram
+                    # history before replay and the partial-ring restart case.
+                    start = max(0, hit - pool.window - 3) if hit >= pool.ring else 0
+                    pool.image_spans[slot] = bind_images(start)
+                # Only text with a full ring, a suffix and an explicitly
+                # provisioned workspace may defer replay until step one.
+                merge = (pool.ring <= hit < len(tokens) and bind_images is None
+                         and getattr(self.model, 'merge_replay', False))
+                if hit and not merge:
+                    replayed = self.model.replay_prefix(slot, tokens[:hit], cancel=cancel)
+                if self.cold:
                     metrics.cache_load_seconds += perf_counter() - mark
                 if cancel is not None and cancel.is_set():
                     raise PrefillCancelled()
                 session = PrefillSession(self, slot, tokens, lease, cancel, metrics)
+                session.cache_keys = keys
                 session.replayed_tokens = replayed
                 metrics.cache_hit_tokens = session.hit_tokens
                 metrics.strategy_seconds += perf_counter() - opened_at
@@ -147,6 +155,7 @@ class Strategy:
 class PrefillSession:
     def __init__(self, strategy, slot, tokens, lease, cancel, metrics=None):
         self.strategy, self.slot, self.tokens = strategy, slot, tokens
+        self.cache_keys = tokens
         self.lease, self.cancel = lease, cancel
         self.metrics = metrics if metrics is not None else QueryMetrics(
             input_tokens=len(tokens))
@@ -194,13 +203,19 @@ class PrefillSession:
                 end = min(len(self.tokens), start + s.model.prefill_chunk_tokens)
                 suffix = self.tokens[start:end]
                 began = perf_counter()
+                begin = start
+                resume = {}
+                if self.slot in s.model.past.replay_pending:
+                    begin = max(0, start - s.model.past.window)
+                    resume['replay_tokens'] = self.tokens[begin:start]
                 result = s.model.prefill_chunk(self.slot, suffix,
-                    history_tokens=self.tokens[max(0,start-3):start], cancel=self.cancel)
+                    history_tokens=self.tokens[max(0,begin-3):begin], cancel=self.cancel, **resume)
+                self.replayed_tokens += start - begin
                 computed_at = perf_counter()
                 if s.cold_kv is not None:
                     drained = []
                     new = store_chunk(s.cold_kv, s.model.past, self.slot,
-                                      self.lease, suffix, namespace=s.namespace,
+                                      self.lease, self.cache_keys[start:end], namespace=s.namespace,
                                       on_drain=drained.append)
                     # The chunk's kernels retire inside store_chunk: the wait
                     # belongs to the compute that queued them, not to the store.
@@ -260,6 +275,7 @@ class PrefillSession:
             if not suffix or len(self.tokens) + len(suffix) > self.strategy.model.past.row_cap:
                 raise ValueError('invalid extension length')
             self.tokens += suffix
+            self.cache_keys += suffix
             self.output = None
 
     def close(self):

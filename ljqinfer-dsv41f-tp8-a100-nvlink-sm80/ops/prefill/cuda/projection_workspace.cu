@@ -86,7 +86,7 @@ torch::Tensor projection(torch::Tensor x,torch::Tensor w,torch::Tensor s,torch::
 #define KS 128            // K chunk per iteration
 #define NT 1             // n8 tiles per warp  -> 8 n per warp
 #define NW 4             // warps per block
-#define NPB (NT * 8 * NW)  // 64 n per block
+#define NPB (NT * 8 * NW)  // 32 n per block
 #define LDW 136           // shared row stride in bf16 elements (pad to dodge bank conflicts)
 #define FIXC 1.32922799578e36f  // 2^120, folds the e4m3->bf16 exponent bias gap
 
@@ -94,6 +94,13 @@ __device__ __forceinline__ uint32_t prmt(uint32_t a, uint32_t b, uint32_t c) {
   uint32_t d;
   asm("prmt.b32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
   return d;
+}
+
+// One row of each warp's weight tile. For a single m16, defer conversion
+// until the MMA loads: store 128 FP8 bytes + 16B bank padding, not 128 BF16s.
+constexpr int PACKED_STRIDE = KS + 16;
+__host__ __device__ constexpr int weight_stride(int mt) {
+  return mt == 1 ? PACKED_STRIDE / sizeof(__nv_bfloat16) : LDW;
 }
 
 // 16 e4m3 bytes -> 16 bf16 (8 packed pairs), scaled by f.
@@ -116,12 +123,12 @@ __global__ void gemm_fp8_tc(const __nv_bfloat16 *__restrict__ x, const uint8_t *
                             int M, int N, int K, int sK, int BPS) {
   extern __shared__ __nv_bfloat16 smem[];
   __nv_bfloat16 *xs = smem;                     // MT*16 rows x LDW
-  __nv_bfloat16 *ws = smem + MT * 16 * LDW;     // NW*8 rows x LDW
+  __nv_bfloat16 *ws = smem + MT * 16 * LDW;     // NW*8 rows x weight_stride(MT)
 
   const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
   const int g = lane >> 2, t = lane & 3;
   const int wn0 = blockIdx.x * NPB + warp * 8;
-  __nv_bfloat16 *wsw = ws + warp * 8 * LDW;
+  __nv_bfloat16 *wsw = ws + warp * 8 * weight_stride(MT);
 
   float acc[MT][NT][4];
 #pragma unroll
@@ -131,7 +138,7 @@ __global__ void gemm_fp8_tc(const __nv_bfloat16 *__restrict__ x, const uint8_t *
 #pragma unroll
       for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
 
-  const int nr = lane >> 2, half = lane & 3;  // weight loader mapping: 16B per lane
+  const int nr = lane >> 2, half = lane & 3;  // weight loader mapping: 32B per lane
 
   // Registers holding the *next* K chunk: the global loads are issued before the
   // mma work of the current chunk so DRAM latency hides behind the tensor cores.
@@ -162,7 +169,6 @@ __global__ void gemm_fp8_tc(const __nv_bfloat16 *__restrict__ x, const uint8_t *
   LOADW(sb * KS) LOADX(sb * KS)
 
   for (int kb = sb; kb < se; ++kb) {
-    const int k0 = kb * KS;
     __syncthreads();
 #pragma unroll
     for (int u = 0; u < 2 * MT; ++u) {
@@ -170,8 +176,13 @@ __global__ void gemm_fp8_tc(const __nv_bfloat16 *__restrict__ x, const uint8_t *
       int c = ((tid + u * NW * 32) % (KS / 8)) * 8;
       *reinterpret_cast<uint4 *>(xs + r * LDW + c) = xpre[u];
     }
-    {
-      __nv_bfloat162 f = __float2bfloat162_rn(FIXC * spre);
+    float scale = spre;  // LOADW below prefetches the next chunk
+    if constexpr (MT == 1) {
+      auto dst = reinterpret_cast<uint8_t *>(wsw) + nr * PACKED_STRIDE + half * 32;
+      *reinterpret_cast<uint4 *>(dst) = wpre;
+      *reinterpret_cast<uint4 *>(dst + 16) = wpre2;
+    } else {
+      __nv_bfloat162 f = __float2bfloat162_rn(FIXC * scale);
       __nv_bfloat162 o[16];
       unpack16(wpre, o, f);
       unpack16(wpre2, o + 8, f);
@@ -188,9 +199,23 @@ __global__ void gemm_fp8_tc(const __nv_bfloat16 *__restrict__ x, const uint8_t *
       uint32_t b[NT][2];
 #pragma unroll
       for (int j = 0; j < NT; ++j) {
-        const __nv_bfloat16 *bp = wsw + (j * 8 + g) * LDW + ks + 2 * t;
-        b[j][0] = *reinterpret_cast<const uint32_t *>(bp);
-        b[j][1] = *reinterpret_cast<const uint32_t *>(bp + 8);
+        if constexpr (MT == 1) {
+          const auto bp = reinterpret_cast<const uint8_t *>(wsw) + g * PACKED_STRIDE + ks + 2 * t;
+          // NPB=32 aligns each CTA to one scale row. Lanes 0..3 supply
+          // its four K32 scales to the warp, in original split-K order.
+          auto f = __float2bfloat162_rn(FIXC * __shfl_sync(0xffffffff, scale, ks / 32));
+#pragma unroll
+          for (int q = 0; q < 2; ++q) {
+            uint32_t v = prmt(*reinterpret_cast<const uint16_t *>(bp + q * 8), 0u, 0x4140u);
+            v = ((v & 0x007f007fu) << 4) | ((v & 0x00800080u) << 8);
+            auto z = __hmul2(*reinterpret_cast<__nv_bfloat162 *>(&v), f);
+            b[j][q] = *reinterpret_cast<uint32_t *>(&z);
+          }
+        } else {
+          const __nv_bfloat16 *bp = wsw + (j * 8 + g) * LDW + ks + 2 * t;
+          b[j][0] = *reinterpret_cast<const uint32_t *>(bp);
+          b[j][1] = *reinterpret_cast<const uint32_t *>(bp + 8);
+        }
       }
 #pragma unroll
       for (int i = 0; i < MT; ++i) {
@@ -257,7 +282,7 @@ torch::Tensor fp8_dense(torch::Tensor x, torch::Tensor w, torch::Tensor sc) {
   auto part = torch::empty({S, M, N}, x.options().dtype(torch::kFloat32));
   const int MT = (M + 15) / 16;
   TORCH_CHECK(MT <= 2, "M too large for this tile");
-  const int smem = (MT * 16 + NW * 8) * LDW * (int)sizeof(__nv_bfloat16);
+  const int smem = (MT * 16 * LDW + NW * 8 * weight_stride(MT)) * (int)sizeof(__nv_bfloat16);
   dim3 blocks(N / NPB, S), threads(NW * 32);
   auto st = at::cuda::getCurrentCUDAStream();
   auto xp = reinterpret_cast<const __nv_bfloat16 *>(x.data_ptr());

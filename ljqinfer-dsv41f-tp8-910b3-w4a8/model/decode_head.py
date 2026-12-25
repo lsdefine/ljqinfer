@@ -283,6 +283,7 @@ class NativeDSpark:
 
     def _operators(self):
         from ops.decode.w4a8 import W4A8GroupedMatmul
+        from ops.decode.w4a8 import DraftBF16Grouped
         from ops.decode.wo_b import DraftSharedDown
         r, ops = self.resources, self.operators
         ops['main'] = Matmul(self.features,self._weight('mtp.0.main_proj.weight'),r['main_projected'])
@@ -301,6 +302,9 @@ class NativeDSpark:
             ops[j,'ob'] = WoB(r['oa'],self._weight(p+'.attn.wo_b.weight'),r['attention_sum'],self.wo_b_tiling)
             for suffix,x,y in [('13','routed_rows','routed_hidden'),('2','routed_act','routed_down')]:
                 stem = p+'.ffn.w'+suffix
+                if stem+'.bf16' in self.weights.data:
+                    ops[j,'routed'+suffix] = DraftBF16Grouped(r[x], self.weights[stem+'.bf16'], r['ends'], r[y])
+                    continue
                 ops[j,'routed'+suffix] = W4A8GroupedMatmul(r[x],self.weights[stem+'.weight'],
                     self.prepare_routed_scale(stem+'.scale'),self.weights[stem+'.hp_bias'],r['ends'],r[y],
                     quantized=r['quantized'+suffix],counts=r['counts'+suffix],raw_quantized=r['raw'+suffix],
@@ -308,7 +312,10 @@ class NativeDSpark:
             ops[j,'shared_down'] = DraftSharedDown(
                 r['shared_act'],self._weight(p+'.ffn.shared_experts.w2.weight'),
                 r['shared_sum'],self.draft_down_tiling)
-        ops['head'] = DraftVocab(r['head_norm'],self.weights['mtp.2.head.weight'],r['logits'],self.draft_vocab_tiling)
+        head=self.weights['mtp.2.head.weight']
+        self.fp32_head=head.dtype==torch.float32
+        ops['head'] = (Matmul(r['router_x'],head,r['logits']) if self.fp32_head else
+                       DraftVocab(r['head_norm'],head,r['logits'],self.draft_vocab_tiling))
         ops['markov'] = MarkovHead(
             r['markov_embed'],self.weights['mtp.2.markov_head.head.weight'],
             r['markov_bias'],self.markov_tiling)
@@ -387,6 +394,7 @@ class NativeDSpark:
             self._moe(j,workspace)
             self._expand(r['moe_out'],r['h1'],r['h0'])
         self._collapse(r['h0'],r['pre2'],self._weight('mtp.2.norm.weight'),r['head_norm'])
+        if self.fp32_head: self._leaf('dec_gate_cast',(r['head_norm'],r['router_x']),(self.batch,))
         self.operators['head'](workspace)
         for step in range(5):
             self._leaf('dec_ds_lookup',(r['ids'],self.weights['mtp.2.markov_head.embed.weight'],r['markov_embed']),

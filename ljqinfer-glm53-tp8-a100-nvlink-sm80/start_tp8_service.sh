@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")"
-PY=/mnt/data/kw/anaconda3/bin/python
+PY=python
 exec 9>/tmp/ljqinfer_glm53_service.lock
 flock -n 9 || { echo "GLM53 service launcher already running" >&2; exit 1; }
 ENGINE_PID=""

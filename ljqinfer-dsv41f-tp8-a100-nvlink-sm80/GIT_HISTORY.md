@@ -4397,3 +4397,232 @@ back through the sort permutation directly and no inverse permutation is
 needed.  The host-side checks in tests/test_top_p_sampling.py pin the cut and
 the draw against a transcription of that chain.
 ```
+
+---
+
+```text
+Reuse multimodal prefixes and compress the A100 cold KV token tree
+
+Fingerprint normalized image patches and grid geometry on rank zero. Bind only images needed after cold restore, including replay and Engram history. Keep original IDs in model input. Split radix edges on divergence, coalesce after eviction and support clipped prefix leases.
+
+node03: 121 CPU tests passed (test model path redirected). Two Gloo ranks, synthetic compute: red repeat 1064/1208, blue replacement 368, two-image repeat 1760/1904. 64 Ki-token microbenchmark: 65537 to 9 nodes, median lookup 11.36 to 1.04 ms. No CUDA TP8 run: both vLLM groups serving traffic.
+```
+
+---
+
+```text
+A100 TP8: serve 1214 with exact B1..16 graphs and tiled Q6 routing
+
+Share serial graph workspace across widths, retain live graph state, remove duplicate position stores, and tile router tokens in grid Z without split/copy launches. Raise CUDA commit bound and reject overflow before boarding. Keep node09 cache and model identity.
+
+34 targeted tests passed. Rank0 post-capture reserved 76478 -> 71026 MiB vs naive B16. Mixed greedy 16/16 equal to serial, 19-way burst, 33k prefill and 400 overflow passed. Coding 384 tokens x 16 in 16.963s. See README for caveats.
+```
+
+---
+
+```text
+A100 TP8: reuse trunk FP4 loads per expert and push NVLink reductions into alternating inboxes
+
+Keep exact B1..16 captures and BF16 reduction order. B16 fixed decode median 94.160 -> 74.105 -> 69.744 ms. Five widths retain token digest; 35 targeted tests and 700 graph reductions per rank pass. Include replay and HTTP benchmarks.
+```
+
+---
+
+```text
+TP8: allow 1M rows under FIFO page reservations and shard partial prefill tiles
+
+Keep exact B1..16 graphs. Bound scratch via paged sparse loads, serial live scores and streamed cache restores. Enable TP8 reduction per query tile. 130 tests passed; 1,048,539-token model prefill 329.44 -> 169.18 s, repeat 2.60 s. Checked exact admission limit and 19-way burst.
+```
+
+---
+
+```text
+TP8: fuse four-head prefill scores and quantize routed inputs once per token
+
+Use BF16 inputs and FP32 accumulation for TP8 four-head index tiles. Keep head order and separate multiply/add; retain the general route for other shapes. Stage the per-token quantized activation in not-yet-live down scratch before expert gather for >=256 rows. Add score, selection, route parity tests and a no-prefix HTTP sweep.
+
+node09, 8 A100: 144 selected tests passed. Same 262139-token requests 24.713/24.726 -> 18.779/19.070 model seconds. Exact 262144 tokens: 12911/12947/13167 tok/s. Synthetic Python near 256 Ki: 12448/12323 warmed; initial 228741 tokens only 11790. Not a cold or short-request guarantee.
+```
+
+---
+
+```text
+TP8: reuse resident prefix pages and adopt fastokens for long appends
+
+Match complete physical pages by cache, entry and absolute span under the strategy lock; consume tags on allocation. Trim sliding-window leases before pinning. Keep bounded tail replay. Skip redundant ID radix sort only for ordered tiles. Reduce idle boarding grace to 10 ms. Use fastokens 0.3.7 for input only.
+
+node09: 146 selected tests passed. Three matched 42-request series; at 262019 cached tokens +8192 filler, mean localhost wall 3.717 -> 2.569 -> 1.250 s with fastokens (two measured branches). +16384: 4.238 -> 3.413 -> 2.047 s. Growing synthetic Python: nine appends, correct early ID each time. Serial only; not a batching throughput guarantee.
+```
+
+---
+
+```text
+TP8 prefill: shard partial index tiles and vectorize active FP4 bank expansion
+
+Keep 8192 chunks and 3072 query tiles. Reduce-scatter up to seven extra scratch rows then discard after gathering. Use device counts to skip empty grouped experts and emit 16 bytes per thread. Retain scalar unpack as parity oracle.
+
+A100 TP8: 152 tests passed. Exact topk on eight synthetic lengths across 8 ranks, 3071 rows 28.912 -> 8.780 ms; tiny tails can regress. Matched 42 HTTP requests per build, 32 stratified samples at 130947 cached: synced compute incl writes 12228 -> 14697 tok/s, 31 faster. Not TTFT.
+```
+
+---
+
+```text
+Keep zero-row compressed cache fields out of the shared allocator
+
+A single token starting at an even position publishes no complete pairs. Retain geometry but allocate no extent. Six cache tests and both 8193 probes at hit 130948 passed after reproducing rank 0 failure.
+```
+
+---
+
+```text
+Pipeline SM80 sparse MLA gathers and transpose PV fragments in shared memory
+
+Overlap cp.async with compute across two 32-key tiles. Use ldmatrix.trans and unroll the QK contraction to remove local array traffic. Test paged masks, empty tiles and partial head counts. Reject stale or drifting cache hits in the append benchmark.
+
+A100 old/new exact on six synthetic shapes, 8192 rows 5.079 -> 2.874 ms. 155 regressions passed. Matched 42 HTTP requests per build at RUN=sm8, 130948 cached. 32 stratified samples, synced prefill including store 14665 -> 15402 tok/s (+5.03%), 32 faster. Second 3281 sample includes 335 ms store; not removed.
+```
+
+---
+
+```text
+Shard TP8 prefill by query and exchange heads before long index scoring
+
+Replicated keys let each GPU compute all 32 heads for its own rows. Keep FP32 partials (rank order, not bitwise NCCL), causal limits, stable cutoff ties and short path. 157 tests passed, integer TP8 oracle exact across six tails. At 1031045 hits, 32 stratified appends 14187 tok/s incl. 417ms store outlier. Three prompts above 1048530 passed recall, >14800 compute tok/s.
+```
+
+---
+
+```text
+Limit synchronous pinned cache growth to 128 MiB per arena segment
+
+Keep the existing 80 GiB budget and lazy reuse. 1M append store peak 417 -> 107 ms over two matched sweeps; aggregate compute 14187 -> 14179 tok/s. 157 tests pass. Empty-storage fragmentation simulation over 12k mixed allocations reserved 80.125 GiB peak.
+```
+
+---
+
+```text
+Accelerate TP8 CED128 with segmented CUDA graphs and warp FP4 MMA
+
+Capture six fixed decoder segments around the five length-dependent
+index selections. Refresh positions, rotary data, paged addressing and
+window rows per slot. Keep eager fallback and prewarm on a private row.
+Tile routed GEMM by 16 rows, decode FP4 directly into warp operands and
+parallelize stable route placement. Cover skew and graph replay in tests.
+
+node09 8x A100: eager vs graph exact logits, hidden and all 20
+windows on two slots and five lengths up to 131073 (4 replays each).
+HTTP matched hits and append sizes 512..12288, 18 samples per context:
+median finish ms 63.70->41.40 / 67.17->45.16 / 74.26->52.27 at 32/64/128K.
+128K B4 192-token appends: finish improved but TTFT regressed with
+variable cache load and prefill; not claiming end-to-end concurrency gains.
+MoE tests 4 passed. Full suite 330 passed, 1 skipped, 13 failed; failures
+also reproduced with the prior Python paths. Add bench/check_ced_graph.py.
+```
+
+---
+
+```text
+perf(cache): DMA HostArena slices into TP packets and merge text replay into first chunk
+
+Rank zero bypasses pageable cat; reuse bounded GPU staging across groups
+and drain before recycling host leases. Restore 128 hot rows together with
+the first up-to-8192 new tokens. Old global rows stay immutable, rebuild
+carry at the cut, account and publish only suffix. Keep image replay split.
+
+node09 8xA100 vs c32aa3c. Forced full TP restore median (4 each):
+64K 88.08->12.45 ms, 130949 tokens 172.08->23.14 ms. Compare load+compute
+since replay is charged to chunk now. 92 HTTP retrieval checks per build;
+matched B1 TTFT medians 512->450 / 532->463 / 598->523 ms (18 appends
+per 32/64/128K, 512..12288 incl 8192 and 8193). 192-token B4 TTFT
+708->528 and 839->679 ms (64/128K, 12 rows per length).
+
+84 CPU cache/prefix tests pass including odd/even split vs joint attention.
+Separate CUDA tests retain known test_ced_finish chunks0 failure. FP outputs
+NOT bitwise: 4 synthetic repeated-token split/joint comparisons cosine
+.9940-.9978, argmax differed at 2048+192 (555 vs 19122). No quality claim.
+```
+
+---
+
+```text
+perf(rpc): reuse validated prompts and send packed int32 text IDs through TP
+
+Build once for streaming/nonstreaming messages and chat; retain direct
+service methods. Local text RPC uses little-endian i32; JSON retained for
+images/legacy callers. Validate vocab bounds before enqueue, broadcast i32
+and share one materialized prompt tuple. Avoid bytewise stream parsing.
+No model, scheduler, chunk size or KV cache changes.
+
+node09 TP8 SSE localhost, 78 requests/version incl 3 cold; matching hit,
+append length, chunks and output counts; all answered 738624. Median to
+first content for 128K hit +192: B1 n=5 305.0 ->229.9 ms, 4 concurrent
+n=16 748.1 ->564.0 ms; +512 B1 n=4 318.7 ->241.5 ms. 119 CPU tests pass,
+18 skipped. Live invalid -1/129280 rejected with 400. Health OK.
+```
+
+---
+
+```text
+perf(decode): capture KV commit and draft handoff on device
+
+Read live accepted counts, slot rows and cursors in the draft graph.
+Publish completed compressed rows and surviving residual ring entries,
+advance device positions, then gather seeds without a host roundtrip.
+Mirror positions after the stream drains. No W6 or sampling changes.
+
+A100 TP8 same prompts, median of 26 steps after 6 warmups. B1/4/8/9/16
+15.420/27.056/39.161/45.392/71.102 -> 14.975/25.437/37.537/44.425/69.265 ms;
+all five 32-step token digests match. 42 GPU regression tests passed,
+including remapped slots, mixed counts, ring wrap and page crossings.
+22 HTTP requests completed incl 4-way at 128K. Four warm 128K x768
+single requests 16.718-16.879 ms/step. Kept original FP4 kernel after
+same-device launch bounds/unrolling ablations failed to beat it.
+```
+
+---
+
+```text
+perf(sm80): parallelize FP4 Down tail and stage packed FP8 for small M
+
+Limit each expert tile to two routes and split q=8 across all four
+lanes. Shuffle partial sums back to lane zero before scaling to keep
+the original FMA and reduction order. At M<=16 stage E4M3 weights in
+shared memory, broadcast K32 scales and expand in MMA registers.
+Leave the two-m16 path and split-K order intact. Check bit patterns
+against that path during graph replay with changing inputs/scales.
+
+node09 TP8, 45 tests passed. Fixed 32-round bench vs 924cad5: B1/4/8/9/16
+14.964/25.367/37.468/44.376/69.745 -> 14.685/24.845/36.509/43.612/67.607
+ms median with matching token counts and digests. B16 Down 13.288 ->
+11.783 ms. All 22 HTTP requests completed; warm 128K x768 B1 median
+16.496 ms/step vs 16.759 in previous run, not a token equality test.
+```
+
+---
+
+```text
+perf(sm80): coalesce TP8 FP4 MoE activation reads in Gate/Up and Down
+
+Pack each 5120-wide input once in extra routing CTAs, using the first T
+rows of the existing Down scratch until Gate/Up finishes. Transpose full
+128-element tiles at the intermediate store; keep the 32-element tail.
+Apply sign masks after byte permutation. No bank repacking, extra launch,
+or change to the accumulation tree. Check BF16 storage bits on graph
+replay against single-route reference, including odd widths 7 and 95.
+
+45 focused tests passed. 8xA100 fixed 32-round benchmark vs 4819097,
+median after 6 warmup rounds B1/4/8/9/16 ms:
+14.812/24.801/36.501/43.535/68.471 -> 14.379/23.699/34.250/40.839/62.600.
+Matching counts and digests at all widths. Rank 0 B16 Gate/Up 16.701 ->
+12.719 ms, Down 11.783 -> 10.514. 30 HTTP requests completed; 12 warm
+128K x768 B1 median 16.184 ms/step including two slower samples with
+increased control time (17.213 and 17.326 wall ms/step).
+```
+
+---
+
+```text
+chore: retire one-off profiler and FP4 padding experiment; group microbench with bench
+
+Remove the generator targeting the absent bench/decode_graph.py and the unused pad generator/output. Keep the standalone width benchmark under bench/. No runtime changes from 8ab74ea. Checked Python compilation, launcher syntax and live 96-token HTTP completion on node09.
+```

@@ -16,10 +16,8 @@ class PageTable:
         self.n_slots, self.max_seq = n_slots, max_seq
         self.n_pages, self.page_tokens = n_pages, page_tokens
         self.max_pages = (max_seq + page_tokens - 1) // page_tokens
-        # What one row can really hold: its equal share of the pool, in
-        # whole pages.  Static shapes size themselves off this, never off
-        # max_seq, so the addressable span stays free to be huge.
-        self.row_cap = min(max_seq, n_pages // n_slots * page_tokens)
+        # A row can borrow idle pages. The scheduler budgets live rows together.
+        self.row_cap = min(max_seq, n_pages * page_tokens)
         self.table = torch.full((n_slots, self.max_pages), -1,
                                 dtype=torch.int64, device=device)
         self._owned = [[] for _ in range(n_slots)]
@@ -27,6 +25,8 @@ class PageTable:
         # physical_rows() is called once per layer per write with identical
         # arguments (40 layers share one page table): each call costs ~6 tiny
         # CUDA launches, so memoize per allocation generation.
+        # Non-owning hints only. A normal allocation always invalidates them.
+        self.restored = {}
         self._rows_ver = 0
         self._rows_cache = {}
 
@@ -35,6 +35,7 @@ class PageTable:
             raise IndexError("slot out of range")
 
     def to_(self, device):
+        self.restored.clear()
         self.table = self.table.to(device)
         self._rows_ver += 1
         self._rows_cache.clear()
@@ -59,6 +60,8 @@ class PageTable:
             pages = self._free[-extra:][::-1]
             self.table[slot, have:required] = torch.tensor(
                 pages, dtype=self.table.dtype, device=self.table.device)
+            for page in pages:
+                self.restored.pop(page, None)
             del self._free[-extra:]
             self._owned[slot].extend(pages)
 

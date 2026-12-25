@@ -1,6 +1,6 @@
 """Weight-independent cold-cache reference with token-exact prefix indexing.
 
-Variable-length global history segments with clipped prefix leases. Token trie
+Variable-length global history segments with clipped prefix leases. Radix tree
 metadata is independent of tensor geometry. Leases pin the complete restore
 chain; only unused leaf endpoints may be evicted. Copies complete before publish.
 Tensor bytes are budgeted; Python metadata and allocator overhead are not.
@@ -40,7 +40,7 @@ class Entry:
 @dataclass
 class Node:
     parent: int
-    token: int | None
+    edge: tuple
     children: dict = field(default_factory=dict)
     entry: int = 0
 
@@ -94,6 +94,10 @@ class Store:
         if old is not None:
             c.shm.free(*old)
         nbytes = value.numel() * value.element_size()
+        # A one-token tail can complete no compression groups. Publish its
+        # empty field for geometry checks without reserving a shared extent.
+        if not nbytes:
+            return torch.empty(value.shape, dtype=value.dtype, device='cpu')
         offset = c.shm.alloc(nbytes)
         self.staged[key] = (offset, nbytes)
         return c.shm.view(offset, tuple(value.shape), value.dtype)
@@ -129,16 +133,8 @@ class Store:
             c = self.cache
             if set(self.written) != set(c.fields):
                 raise RuntimeError('cannot publish incomplete fields')
-            parent = self.parent.ids[-1] if self.parent.ids else 0
             end = self.parent.token_count + len(self.tokens)
-            node = c._lease_node(self.parent)
-            for token in self.tokens:
-                if token not in c.nodes[node].children:
-                    new = c.next_node
-                    c.next_node += 1
-                    c.nodes[new] = Node(node, token)
-                    c.nodes[node].children[token] = new
-                node = c.nodes[node].children[token]
+            node, _ = c._walk(self.parent, self.tokens, insert=True)
             if c.nodes[node].entry:
                 raise ValueError('prefix already stored; obtain a new lookup')
             i = c.next_id
@@ -196,7 +192,7 @@ class ColdCache:
         self.namespace, self.budget_bytes = namespace, int(budget_bytes)
         self.pin_memory, self.used_bytes = pin_memory, 0
         self.storage = {key: {} for key in self.fields}
-        self.nodes, self.next_node = {0: Node(-1, None)}, 1
+        self.nodes, self.next_node = {0: Node(-1, ())}, 1
         self.entries, self.next_id, self.clock = {}, 1, 0
         self.active, self.lock = None, RLock()
         # Optional cross-process payload arena.  Every TP rank computes a
@@ -208,40 +204,76 @@ class ColdCache:
         if lease.cache is not self or lease.closed:
             raise RuntimeError('foreign or closed cache lease')
 
-    def lookup(self, tokens, *, namespace):
+    def lookup(self, tokens, *, namespace, trim_tail=0):
         if namespace != self.namespace:
             raise ValueError('cache model/layout namespace mismatch')
-        tokens = tuple(int(t) for t in tokens)
+        tokens = tuple(map(int, tokens))
         with self.lock:
-            node, matched, best = 0, 0, 0
-            for token in tokens:
-                next_node = self.nodes[node].children.get(token)
-                if next_node is None:
-                    break
-                node, matched = next_node, matched + 1
-                if self.nodes[node].entry:
-                    best = self.nodes[node].entry
-            # A token trie match inside a stored segment is now restorable.
+            node, matched = self._walk(None, tokens)
+            if trim_tail and matched:
+                # Preserve lookup(tokens[:keep]) backing choice at branches,
+                # without converting all ids or pinning the full chain twice.
+                tokens = tokens[:max(0, matched - trim_tail)]
+                node, matched = self._walk(None, tokens)
+            # A hit may stop inside an edge. Any descendant endpoint backs it.
+            best = 0
             if matched:
-                pending = [node]
-                while pending:
-                    candidate = pending.pop()
-                    best = self.nodes[candidate].entry
-                    if best:
-                        break
-                    pending.extend(self.nodes[candidate].children.values())
-                if not best:
-                    raise RuntimeError('trie path has no live backing entry')
+                while not self.nodes[node].entry:
+                    node = next(iter(self.nodes[node].children.values()))
+                best = self.nodes[node].entry
             lease = self.pin_endpoint(best, namespace=namespace)
             lease.tokens, lease.matched_tokens, lease.end = tokens, matched, matched
             return lease
 
-    def _lease_node(self, lease):
-        node = self.entries[lease.ids[-1]].node if lease.ids else 0
-        end = self.entries[lease.ids[-1]].end if lease.ids else 0
-        for _ in range(end - lease.token_count):
-            node = self.nodes[node].parent
-        return node
+    def _child(self, parent, edge):
+        key = self.next_node
+        self.next_node += 1
+        self.nodes[key] = Node(parent, edge)
+        self.nodes[parent].children[edge[0]] = key
+        return key
+
+    def _walk(self, lease, tokens, *, insert=False):
+        """Return covering node and match length (-1 for inexact suffix)."""
+        node = 0
+        if lease is not None and lease.ids:
+            entry = self.entries[lease.ids[-1]]
+            node, extra = entry.node, entry.end - lease.token_count
+            # A clipped lease can start an append anywhere inside a chunk.
+            while extra:
+                edge = self.nodes[node].edge
+                node = self.nodes[node].parent
+                if extra < len(edge):
+                    tokens = edge[:-extra] + tokens
+                    break
+                extra -= len(edge)
+        pos = 0
+        while pos < len(tokens):
+            child = self.nodes[node].children.get(tokens[pos])
+            if child is None:
+                break
+            branch = self.nodes[child]
+            edge = branch.edge
+            if tokens[pos:pos+len(edge)] == edge:
+                pos += len(edge)
+                node = child
+                continue
+            n = 1
+            while pos+n < len(tokens) and tokens[pos+n] == edge[n]:
+                n += 1
+            pos += n
+            if not insert:
+                # A strict partial match cannot be an exact suffix endpoint.
+                return child, pos if lease is None else -1
+            node = self._child(node, edge[:n])
+            branch.parent, branch.edge = node, edge[n:]
+            self.nodes[node].children[edge[n]] = child
+            break
+        if pos < len(tokens):
+            if insert:
+                node = self._child(node, tokens[pos:])
+            elif lease is not None:
+                return node, -1
+        return node, pos
 
     def spans(self, lease):
         """Disjoint backing slices, clipping covering ancestors at branch starts."""
@@ -262,11 +294,9 @@ class ColdCache:
             raise ValueError('cache model/layout namespace mismatch')
         with self.lock:
             self._validate(parent)
-            node = self._lease_node(parent)
-            for token in tokens:
-                node = self.nodes[node].children.get(token)
-                if node is None:
-                    return None
+            node, match = self._walk(parent, tuple(tokens))
+            if match < 0:
+                return None
             entry = self.nodes[node].entry
             return self.pin_endpoint(entry, namespace=namespace) if entry else None
 
@@ -292,7 +322,7 @@ class ColdCache:
             return Lease(self, reversed(ids), (), end)
 
     def prepare(self, parent, tokens):
-        tokens = tuple(int(t) for t in tokens)
+        tokens = tuple(map(int, tokens))
         with self.lock:
             self._validate(parent)
             if self.active is not None:
@@ -320,9 +350,20 @@ class ColdCache:
             self.used_bytes -= e.nbytes
             node = e.node
             self.nodes[node].entry = 0
-            while node and not self.nodes[node].entry and not self.nodes[node].children:
-                old = self.nodes.pop(node)
-                del self.nodes[old.parent].children[old.token]
+            while node and not self.nodes[node].entry:
+                old = self.nodes[node]
+                if len(old.children) > 1:
+                    break
+                del self.nodes[node]
+                siblings = self.nodes[old.parent].children
+                if old.children:
+                    child, = old.children.values()
+                    branch = self.nodes[child]
+                    branch.parent = old.parent
+                    branch.edge = old.edge + branch.edge
+                    siblings[old.edge[0]] = child
+                    break
+                del siblings[old.edge[0]]
                 node = old.parent
 
     def read(self, lease, segment):
@@ -345,5 +386,5 @@ class ColdCache:
                     for block in blocks:
                         self.shm.free(*block)
             self.blocks.clear()
-            self.nodes = {0: Node(-1, None)}
+            self.nodes = {0: Node(-1, ())}
             self.used_bytes = 0

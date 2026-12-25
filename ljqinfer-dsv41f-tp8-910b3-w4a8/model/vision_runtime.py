@@ -4,6 +4,7 @@ Only patches are broadcast; every rank obtains the same aligned embeddings.
 No vision work or collective is performed for text requests.
 """
 import json
+from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from safetensors import safe_open
 
 from model.vision import ViT, Aligner
 
-VISION_SHARD = 'vision-00001-of-00001.safetensors'
+INDEX_NAME = 'quant_model_weights.safetensors.index.json'
 
 
 class RowLinear(nn.Module):
@@ -47,9 +48,16 @@ def load_vision(root, device, world=8, rank=0, group=None):
         vision, aligner = ViT(args), Aligner(args)
     # Keep vision, aligner and image delimiters tied to the same quantized checkpoint.
     # Missing tensors fail closed; never fall back to a previous model's weights.
+    index = json.loads((root/INDEX_NAME).read_text())['weight_map']
+    handles = {}
     def get(name):
-        with safe_open(root/VISION_SHARD, framework='pt', device='cpu') as f:
-            return f.get_tensor(name)
+        shard = index.get(name)
+        if shard is None:
+            raise KeyError('missing vision tensor: '+name)
+        f = handles.get(shard)
+        if f is None:
+            f = handles[shard] = stack.enter_context(safe_open(root/shard, framework='pt', device='cpu'))
+        return f.get_tensor(name)
     def bind(module, prefix):
         # Load each module directly in its final layout; never allocate a full tower on GPU.
         for name, child in list(module.named_modules()):
@@ -78,13 +86,14 @@ def load_vision(root, device, world=8, rank=0, group=None):
         for name, child in module.named_modules():
             if child.__class__.__name__ == 'RMSNorm':
                 child.weight = nn.Parameter(get(prefix+name+'.weight').to(device=device, dtype=torch.float32), requires_grad=False)
-    bind(vision, 'vision.')
-    bind(aligner, 'aligner.')
-    if world > 1:
-        for block in vision.blocks:
-            block.attn.n_heads //= world
-    delimiters = {k:get('image_'+k).to(device=device, dtype=torch.bfloat16)
-                  for k in ('start','end','newline')}
+    with ExitStack() as stack:
+        bind(vision, 'vision.')
+        bind(aligner, 'aligner.')
+        if world > 1:
+            for block in vision.blocks:
+                block.attn.n_heads //= world
+        delimiters = {k:get('image_'+k).to(device=device, dtype=torch.bfloat16)
+                      for k in ('start','end','newline')}
     return VisionRuntime(vision.eval(), aligner.eval(), delimiters, device)
 
 

@@ -32,10 +32,12 @@ LOG=$LOGS/pd_node$NODE.log
 FRONT_LOG=$LOGS/api_front.log
 
 start_engine() {
+  # Source once: both the engine and HTTP frontend inherit this environment.
+  set +u; . "$ENV_SH" || return 1
+  export LD_LIBRARY_PATH=${LD_LIBRARY_PATH#/data/apps/cann_compat:}
+  export LJQINFER_TOKENIZER="${MODEL_ROOT:?Set MODEL_ROOT}/tokenizer.json"
+  test -r "$LJQINFER_TOKENIZER" || { echo "missing tokenizer: $LJQINFER_TOKENIZER" >&2; return 1; }
   mkdir -p "$LOGS"
-  # Both hosts keep CANN, torch_npu and ninja here; a non-interactive shell on the
-  # decode host does not pick them up on its own.
-  [ -f "$ENV_SH" ] && . "$ENV_SH"
   rm -f /root/.cache/torch_extensions/*/lock 2>/dev/null
   cd "$ROOT" || exit 1
   TASK_QUEUE_ENABLE=1 OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 PYTHONPATH="$ROOT" \
@@ -62,7 +64,6 @@ start_engine() {
 }
 
 start_front() {
-  [ -f "$ENV_SH" ] && . "$ENV_SH"
   cd "$ROOT" || exit 1
   PYTHONPATH="$ROOT" setsid nohup python3 -m server.server > "$FRONT_LOG" 2>&1 < /dev/null &
   for _ in $(seq 1 30); do

@@ -16,11 +16,14 @@ def serve():
     from model.c588_decode import prepare
     from model.cold import RestoreWorkspace
     from model.vision_runtime import load_vision
-    from model.host_control import install
+    from strategy.command_channel import command_channel
     root, store = Path(sys.argv[1]), sys.argv[2]
     rank = int(os.environ['OMPI_COMM_WORLD_RANK']); bind_numa(rank)
     torch.cuda.set_device(rank); device=torch.device('cuda',rank)
-    dist.init_process_group('gloo',store=dist.FileStore(store,16),rank=rank,world_size=16,timeout=timedelta(minutes=30))
+    world = sched.RANKS_PER_NODE
+    rendezvous = dist.FileStore(store, world)
+    dist.init_process_group('gloo', store=rendezvous, rank=rank, world_size=world,
+                            timeout=timedelta(minutes=30))
     with torch.inference_mode():
         eng=sched.Engine(sched.EngineConfig(str(root),rank)); comm=Parallel16();comm.ep_bf16=False
         cfg,w,ht,hasher,past,lane,ep=mount(root,rank,device,comm,eng.config,sched.CHUNK)
@@ -28,32 +31,39 @@ def serve():
         bind_wo(lane); dec=prepare(cfg,w,ht,hasher,past,lane,ep,rank,device,comm,batches=sched.DECODE_BATCHES)
         free,total=torch.cuda.mem_get_info(device)
         print(f'BOOT_CAPTURED rank={rank} free={free}',flush=True)
-        ctl=install(dec,rank,store)
         eng.tp=comm;eng.past=past;eng.compute=lane;eng.decode_compute=dec;eng.weights=dec.weights
         eng.prefill_chunk=sched.CHUNK;eng.role='solo';eng.host_index=0
         eng.vision=load_vision(root,device,world=comm.world,rank=rank,all_reduce=comm.sum).allocate_buffers(sched.SLOTS)
         eng.vision.warmup()
         print(f'BOOT_VISION_READY rank={rank}',flush=True)
         eng.restore_workspace=RestoreWorkspace(past,device)
-        # Followers block in command() while rank zero waits for a request.
-        # Match A100/910B3 idle control lifetime, not the startup timeout.
-        ctrl = dist.new_group(backend='gloo', timeout=timedelta(days=365))
-        eng.bind_scheduler(eos_id=cfg.get('eos_token_id',1),ctrl=ctrl,chunk=sched.CHUNK)
-        eng.bind_cold_cache(budget_bytes=sched.cold_budget_bytes(),namespace=sched.COLD_NAMESPACE)
-        free,total=torch.cuda.mem_get_info(device)
-        print(f'BOOT_MEMORY rank={rank} total={total} free={free} pool_tokens={sched.POOL_TOKENS} max_seq={sched.MAX_SEQ}',flush=True)
-        # Captures and vision are resident; MCCL peer buffers and variable-shape
-        # prefill scratch still grow after READY. Require headroom on every die.
-        if free < 6 << 30:
-            raise RuntimeError(f'C588 rank={rank} free={free} below 6 GiB startup reserve; '
-                               'reduce LJQINFER_POOL_TOKENS before serving')
-        dist.monitored_barrier(timeout=timedelta(minutes=10))
         try:
-            if rank==0:
-                jobs=queue.Queue();sched.serve_rank0(eng,jobs)
-                print(f'ENGINE_READY port={os.getenv("LJQINFER_ENGINE_PORT","62001")} max_seq={sched.MAX_SEQ} pool_tokens={sched.POOL_TOKENS} cold_align={getattr(eng,"cold_align",1)}',flush=True)
-                sched.drive(eng,jobs,eng.max_batch);eng.command(sched.OP_STOP)
-            else:
-                while eng.command() is not False: pass
+            with command_channel(rendezvous, rank, world) as exchange_header:
+                eng.bind_scheduler(eos_id=cfg.get('eos_token_id', 1), ctrl=dist.group.WORLD,
+                                   exchange_header=exchange_header, chunk=sched.CHUNK)
+                namespace = ('dsv41f-fp4-' + root.name if cfg.get('routed_format') == 'fp4'
+                             else sched.COLD_NAMESPACE)
+                eng.bind_cold_cache(budget_bytes=sched.cold_budget_bytes(), namespace=namespace)
+                free,total=torch.cuda.mem_get_info(device)
+                print(f'BOOT_MEMORY rank={rank} total={total} free={free} pool_tokens={sched.POOL_TOKENS} max_seq={sched.MAX_SEQ}',flush=True)
+                # Captures and vision are resident; MCCL peer buffers and variable-shape
+                # prefill scratch still grow after READY. Require headroom on every die.
+                if free < 6 << 30:
+                    raise RuntimeError(f'C588 rank={rank} free={free} below 6 GiB startup reserve; '
+                                       'reduce LJQINFER_POOL_TOKENS before serving')
+                dist.monitored_barrier(timeout=timedelta(minutes=10))
+                if rank == 0:
+                    jobs = queue.Queue()
+                    sched.serve_rank0(eng, jobs)
+                    port = os.getenv('LJQINFER_ENGINE_PORT', '62001')
+                    print(f'ENGINE_READY port={port} max_seq={sched.MAX_SEQ} '
+                          f'pool_tokens={sched.POOL_TOKENS} cold_align={eng.cold_align}', flush=True)
+                    sched.drive(eng, jobs, eng.max_batch)
+                    eng.command(sched.OP_STOP)
+                else:
+                    while eng.command() is not False:
+                        pass
         finally:
-            ctl.close();dec.close();comm.close();dist.destroy_process_group()
+            dec.close()
+            comm.close()
+            dist.destroy_process_group()

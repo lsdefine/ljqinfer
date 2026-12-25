@@ -1,4 +1,5 @@
 """Image protocol/preprocessing oracle: released source is loaded independently."""
+import os
 import base64
 import importlib.util
 import io
@@ -13,7 +14,7 @@ from PIL import Image
 from server.image_input import (decode_record, inspect_image, expand_images, patchify, validate_payload,
                                 CONFIG, IMAGE_ID)
 
-MODEL = Path('/mnt/data/kw/models/DeepSeek-V4.1-Flash')
+MODEL = Path(os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint'))
 
 
 def uri(size=(84,126), mode='RGB', fmt='PNG'):

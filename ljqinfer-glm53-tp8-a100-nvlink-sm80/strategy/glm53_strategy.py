@@ -55,7 +55,7 @@ def startup(devices=None, prefill_chunk_tokens=None):
     _generator = Generator.load(capacity=CAPACITY,
         prefill_chunk_tokens=(DEFAULT_PREFILL_CHUNK_TOKENS if prefill_chunk_tokens is None else prefill_chunk_tokens))
     from tokenizers import Tokenizer
-    tokenizer = Tokenizer.from_file('/mnt/data2/kw/GLM-5.3-UNCENSORED-FP8/tokenizer.json')
+    tokenizer = Tokenizer.from_file(os.environ.get('GLM53_WEIGHTS', '/path/to/glm53_weights') + '/tokenizer.json')
     ids = tokenizer.encode('The capital of France is').ids
     _generator.generate(ids, max_new_tokens=8, eos_token_ids=[])
     _generator.reset()

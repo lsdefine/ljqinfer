@@ -102,7 +102,15 @@ extern "C" int dec_gate_cast(S s,const U*x,F*y,int b){if(!x||!y||b<1)return -1;w
 extern "C" int dec_tp_cast(S s,const F*x,U*y,int b){if(!x||!y||b<1)return -1;narrow<<<b*120,256,0,s>>>(x,y,b*30720);return mcGetLastError();}
 extern "C" int dec_w8_expand(S s,const signed char*x,const F*sc,U*y,int n,int k){if(!x||!sc||!y||n<1||k<1)return -1;w8<<<n,256,0,s>>>(x,sc,y,k);return mcGetLastError();}
 __global__ void erows_half(const signed char*x,const F*sc,U*y,int side){int row=blockIdx.x,d=threadIdx.x,i=row*256+side*128+d;y[row*128+d]=bf(x[i]*sc[i/32]);}
+__global__ void erows_fp8(const unsigned char*x,const F*sc,U*y,int side){
+    int row=blockIdx.x,d=threadIdx.x,i=row*256+side*128+d;
+    unsigned a=x[i], exp=(a>>3)&15, frac=a&7;
+    float v=exp?__uint_as_float(((exp+120)<<23)|(frac<<20)):frac*(1.f/512);
+    if((a&127)==127)v=__uint_as_float(0x7fc00000u);
+    y[row*128+d]=bf((a&128?-v:v)*sc[i/32]);
+}
 extern "C" int dec_engram_rows_tp16(S s,const signed char*x,const F*sc,U*y,int b,int side){if(!x||!sc||!y||b<1||b>32||side<0||side>1)return -1;erows_half<<<b*18,128,0,s>>>(x,sc,y,side);return mcGetLastError();}
+extern "C" int dec_engram_fp8_tp16(S s,const unsigned char*x,const F*sc,U*y,int b,int side){if(!x||!sc||!y||b<1||b>32||side<0||side>1)return -1;erows_fp8<<<b*18,128,0,s>>>(x,sc,y,side);return mcGetLastError();}
 extern "C" int dec_engram_rows_i8(S s,const signed char*x,const F*sc,U*y,int b){if(!x||!sc||!y||b<1)return -1;erows<<<b*18,256,0,s>>>(x,sc,y);return mcGetLastError();}
 extern "C" int dec_engram_gate(S s,const U*x,const F*rot,const F*kv,const F*w,U*y,int b,F eps){if(!x||!rot||!kv||!w||!y||b<1)return -1;egate<<<b*24,256,0,s>>>(x,rot,kv,w,y,eps);return mcGetLastError();}
 extern "C" int dec_hc_norm(S s,const U*x,const F*p,const F*w,U*y,int b,F eps){if(!x||!p||!w||!y||b<1)return -1;norm<<<b*6,256,0,s>>>(x,p,w,y,5120,eps);return mcGetLastError();}

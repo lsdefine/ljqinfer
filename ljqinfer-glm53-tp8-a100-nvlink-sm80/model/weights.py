@@ -5,6 +5,7 @@ load_tp8 uses an automatically populated shm cache. A rank owns vocabulary rows
 Embedding requires masked local lookup + all-reduce; logits require all-gather.
 This is the weight contract, not an implementation of the whole-model engine.
 """
+import os
 from dataclasses import dataclass
 from pathlib import Path
 import json
@@ -17,8 +18,8 @@ from ops.moe_layer import MoELayerWeights as MoE
 TP, D, N_LAYER, VOCAB = 8, 6144, 78, 154880
 DENSE_LAYERS = frozenset({0, 1, 2})
 SPECIAL = frozenset()  # all routed experts use the same INT4 ABI
-SOURCE = '/mnt/data2/kw/GLM-5.3-UNCENSORED-FP8'
-INT4 = '/mnt/data2/kw/glm53_int4_tp8'
+SOURCE = os.environ.get('GLM53_WEIGHTS', '/path/to/glm53_weights')
+INT4 = os.environ.get('GLM53_INT4', '/path/to/glm53_int4')
 
 Attn = dict[str, torch.Tensor]
 

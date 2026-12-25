@@ -633,13 +633,29 @@ class DecodeBatch:
         # Dedicated per-query HSI pool: live from layer 20 through layer 36.
         self.candidate_rows = a((b,6,16384),ix)
         _src_mt = (b * 6 + 15) // 16
-        self._src_d12 = (
-            a((80, _src_mt, 64, 16), torch.int8),
-            a((b * 6,), fp),
-            a((20, _src_mt, 64, 16), torch.int8),
-            a((b * 6,), fp),
-            a((8 if b * 6 <= 32 else 2, max(32, b * 6), 5120), fp),
-        )
+        if getattr(o.weights, 'allow_w8a8', True):
+            self._src_d12 = (
+                a((80, _src_mt, 64, 16), torch.int8),
+                a((b * 6,), fp),
+                a((20, _src_mt, 64, 16), torch.int8),
+                a((b * 6,), fp),
+                a((8 if b * 6 <= 32 else 2, max(32, b * 6), 5120), fp),
+            )
+            self._src_fp8 = None
+        else:
+            self._src_d12 = None
+            scratch['fp8_norm_xp'] = a((160, _src_mt, 64, 16), torch.uint8)
+            scratch['fp8_norm_xs'] = a((b * 6,), fp)
+            scratch['fp8_qn_xp'] = a((40, _src_mt, 64, 16), torch.uint8)
+            scratch['fp8_qn_xs'] = a((b * 6,), fp)
+            scratch['fp8_part'] = a((8 if b * 6 <= 48 else 2, max(32, b * 6), 5120), fp)
+            self._src_fp8 = (
+                scratch['fp8_norm_xp'],
+                scratch['fp8_norm_xs'],
+                scratch['fp8_qn_xp'],
+                scratch['fp8_qn_xs'],
+                scratch['fp8_part'],
+            )
         for layer in range(40):
             view = past.views[layer]
             source = None
@@ -678,7 +694,7 @@ class DecodeBatch:
                     score_width=width,norm_library=norm,gemm_library=gemm,eps=c['norm_eps'],
                     borrowed=borrowed,w8_prepared=o.w8_prepared,scratch_pages=canonical.index_pool.reserve,
                     candidate_rows=self.candidate_rows if layer >= c['candidate_source_layer'] else None,
-                    produce_candidates=layer == c['candidate_source_layer'], parallel=o.parallel, d12_scratch=self._src_d12)
+                    produce_candidates=layer == c['candidate_source_layer'], parallel=o.parallel, d12_scratch=self._src_d12, fp8_scratch=self._src_fp8)
                 self.sources[layer] = source
             compressed = None
             layer_freq = freq
@@ -712,7 +728,8 @@ class DecodeBatch:
                 allocator=a,prepare_weight=o.weight,w8_prepared=o.w8_prepared,
                 prepare_routed_scale=o.routed_scale, ep_layer=None if o.expert_layers is None else o.expert_layers[layer],
                 wo_b_tiling=o.shared['wo_b_tiling_%d' % b],
-                query_latent=self.sources[layer].query_latent if layer in self.sources else None)
+                query_latent=self.sources[layer].query_latent if layer in self.sources else None,
+                query_latent_fp8=(getattr(self.sources[layer], 'fp8_qn_packed', False) if layer in self.sources else False))
             self.layers.append(target)
             hidden, alternate, pre = output, hidden, target.pre
             if layer in c['dspark_target_layer_ids']:
@@ -862,7 +879,7 @@ class TargetLayer:
                  x, incoming, output, freqs, slots, start, active,
                  norm_library, attention_library, gemm_library, scratch,
                  compressed=None, allocator=None, prepare_weight=None, wo_b_tiling=None,
-                 w8_prepared=None, prepare_routed_scale=None, query_latent=None, ep_layer=None):
+                 w8_prepared=None, prepare_routed_scale=None, query_latent=None, ep_layer=None, query_latent_fp8=False):
         self.ep_layer = ep_layer
         import torch
         from ops.decode.gemm import Matmul, W8Matmul
@@ -1039,9 +1056,10 @@ class TargetLayer:
             else:
                 self.qakv_pair = None
             import ctypes as C
-            self.d12_w8a8 = (batch <= 32)
+            self.d12_w8a8 = batch <= 32 and getattr(weights, 'allow_w8a8', True)
+            self.fp8_dense = False
             self.d12_qakv = self.d12_wkv = self.d12_wqb = self.d12_wqb_src = None
-            self.d12_woa = self.d12_wob = self.d12_shared_route = None
+            self.d12_woa = self.d12_wob = self.d12_shared_route = self.d12_shared_down = None
             self.d12_qakv_prepare_xp = None
             if self.d12_w8a8:
                 from ops.decode.c588_dense import D12Dense
@@ -1082,8 +1100,44 @@ class TargetLayer:
                         and self.shared_route_pair.w.shape[1] == 5120):
                     self.d12_shared_route = D12Dense(self.d12_norm_xp, self.d12_norm_xs,
                                                      self.shared_route_pair.w, self.shared_route_pair.y, self.d12_sk)
-            self.route_shared = self.route_kernel.dec_route_shared
-            self.route_shared.argtypes = [C.c_void_p]*6 + [C.c_int, C.c_int, C.c_float]
+            else:
+                from ops.decode.c588_fp8_dense import FP8Dense
+                self.fp8_dense = True
+                fp8_mt = (t + 15) // 16
+                self.d12_norm_xp = alloc((160, fp8_mt, 64, 16), torch.uint8, name='fp8_norm_xp')
+                self.d12_norm_xs = alloc((t,), fp, name='fp8_norm_xs')
+                self.d12_qn_xp = alloc((40, fp8_mt, 64, 16), torch.uint8, name='fp8_qn_xp')
+                self.d12_qn_xs = alloc((t,), fp, name='fp8_qn_xs')
+                fp8_xp = alloc((160, fp8_mt, 64, 16), torch.uint8, name='fp8_xp')
+                fp8_xs = alloc((t,), fp, name='fp8_xs')
+                fp8_part = alloc((8 if t <= 48 else 2, max(32, t), 5120), fp, name='fp8_part')
+                _qp = library('libljqinfer_c588_ops.so').ljq_qakv_prepare_fp8_xp
+                _qp.argtypes = [C.c_void_p]*8 + [C.c_int, C.c_float, C.c_void_p]
+                _qp.restype = C.c_int
+                self.d12_qakv_prepare_xp = _qp
+                if self.qakv_pair is not None:
+                    self.d12_qakv = FP8Dense(self.d12_norm_xp, self.d12_norm_xs, self.qakv_pair.w, a['qkr'], fp8_part, src_bf16=None)
+                w_kv = weights[prefix + 'attn.wkv.weight']
+                self.d12_wkv = FP8Dense(self.d12_norm_xp, self.d12_norm_xs, w_kv, a['kr'], fp8_part, src_bf16=None)
+                w_qb = weights[prefix + 'attn.wq_b.weight']
+                self.d12_wqb = FP8Dense(self.d12_qn_xp, self.d12_qn_xs, w_qb, a['qraw'], fp8_part, src_bf16=None)
+                self.d12_wqb_src = FP8Dense(self.d12_qn_xp, self.d12_qn_xs, w_qb, a['qraw'], fp8_part,
+                                            src_bf16=None if query_latent_fp8 else a['qn'])
+                w_oa = weights[prefix + 'attn.wo_a.weight']
+                w_ob = weights[prefix + 'attn.wo_b.weight']
+                self.d12_woa = FP8Dense(fp8_xp, fp8_xs, w_oa, low, fp8_part, src_bf16=joined)
+                self.d12_wob = FP8Dense(fp8_xp, fp8_xs, w_ob, local, fp8_part, src_bf16=low)
+                self.d12_shared_route = FP8Dense(self.d12_norm_xp, self.d12_norm_xs, self.shared_route_pair.w,
+                                                 self.shared_route_pair.y, fp8_part, src_bf16=None)
+                w_sdown = weights[prefix + 'ffn.shared_experts.w2.weight']
+                self.d12_shared_down = FP8Dense(fp8_xp, fp8_xs, w_sdown, st, fp8_part)
+            if self.fp8_dense:
+                self.route_shared = self.route_kernel.dec_route_shared_xp
+                self.shared_dst = (fp8_xp.data_ptr(), fp8_xs.data_ptr())
+            else:
+                self.route_shared = self.route_kernel.dec_route_shared
+                self.shared_dst = (sa.data_ptr(),)
+            self.route_shared.argtypes = [C.c_void_p]*(5 + len(self.shared_dst)) + [C.c_int, C.c_int, C.c_float]
             self.moe = mt
             self.modulus, self.pad = past.ring, past.pad
         except BaseException:
@@ -1112,8 +1166,8 @@ class TargetLayer:
             main = torch.cuda.current_stream(self.parallel.device)
             fork, ready = events[:2]
             op(workspace)
-            if self.d12_w8a8:
-                native(self.hc_fused, 'r8hc_xp',
+            if self.d12_w8a8 or self.fp8_dense:
+                native(self.hc_fused, 'r8hc_xp' if self.d12_w8a8 else 'r8hc_fp8_xp',
                        tuple(mix[k] for k in ('z','stats','scale','base','pre','post','comb')) +
                        tuple(residual[k] for k in ('x','pre','norm_weight','normed')) +
                        (self.d12_norm_xp, self.d12_norm_xs),
@@ -1145,12 +1199,15 @@ class TargetLayer:
         if source is None:
             if self.d12_qakv is not None and self.d12_wqb is not None:
                 self.d12_qakv()
-                rc = self.d12_qakv_prepare_xp(
-                    a['qkr'].data_ptr(), a['q_norm'].data_ptr(), a['kv_norm'].data_ptr(),
-                    a['freq'].data_ptr(), a['qn'].data_ptr(), a['kv'].data_ptr(),
-                    self.d12_qn_xp.data_ptr(), self.d12_qn_xs.data_ptr(), b, eps,
-                    torch.cuda.current_stream().cuda_stream)
-                if rc: raise RuntimeError(('ljq_qakv_prepare_xp', rc))
+                if self.d12_qakv_prepare_xp is not None:
+                    rc = self.d12_qakv_prepare_xp(
+                        a['qkr'].data_ptr(), a['q_norm'].data_ptr(), a['kv_norm'].data_ptr(),
+                        a['freq'].data_ptr(), a['qn'].data_ptr(), a['kv'].data_ptr(),
+                        self.d12_qn_xp.data_ptr(), self.d12_qn_xs.data_ptr(), b, eps,
+                        torch.cuda.current_stream().cuda_stream)
+                    if rc: raise RuntimeError(('ljq_qakv_prepare_xp', rc))
+                else:
+                    qakv_prepare(a['qkr'],a['q_norm'],a['kv_norm'],a['freq'],a['qn'],a['kv'],b,eps)
                 self.d12_wqb()
             elif self.qakv_pair is not None:
                 self.qakv_pair()
@@ -1212,9 +1269,12 @@ class TargetLayer:
         pair = self.d12_shared_route() if self.d12_shared_route is not None else self.shared_route_pair()
         rc = self.route_shared(main.cuda_stream, pair.data_ptr(), self.bias.data_ptr(),
                                t['ids'].data_ptr(), t['probabilities'].data_ptr(),
-                               down.storage[0].data_ptr(), len(pair), self.mid, float(self.config['route_scale']))
+                               *self.shared_dst, len(pair), self.mid, float(self.config['route_scale']))
         if rc: raise RuntimeError(('route and shared SwiGLU', rc))
-        down(side_workspace)
+        if self.d12_shared_down is not None:
+            self.d12_shared_down()
+        else:
+            down(side_workspace)
         done=None
         if self.ep_layer is not None:
             self.ep_layer(t['x'], t['ids'], t['probabilities'],

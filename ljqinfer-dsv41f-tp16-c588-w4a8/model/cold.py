@@ -271,12 +271,24 @@ class RestoreWorkspace:
         return self._ensure_hosts()[0]
 
 
+def _restore_tags(cache, spans, page_tokens, limit):
+    # An entry fixes its entire ancestry. Identify each full page by its
+    # final row's backing entry and absolute end, never by prompt length.
+    from weakref import ref
+    owner = ref(cache)
+    end = page_tokens
+    for entry, _, stop in spans:
+        while end <= min(stop, limit):
+            yield owner, entry, end
+            end += page_tokens
+
+
 def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
                       group=None, fabric=None, workspace):
     """Restore through a startup-owned bounded staging area on every rank."""
     if pool.pos[slot] != 0:
         raise ValueError('restore requires an empty destination position')
-    head = torch.zeros(1, dtype=torch.int64)
+    head = torch.zeros(5, dtype=torch.int64)
     root = 0 if group is None else dist.get_global_rank(group, 0)
     # `group` carries host counts over Gloo, `fabric` moves payload on device.
     fabric_root = 0 if hasattr(fabric,"broadcast_bytes") or fabric is None else dist.get_global_rank(fabric, 0)
@@ -292,20 +304,32 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
             cursor = end
         if cursor != lease.token_count:
             raise ValueError('cache spans do not match lease token_count')
+        # TP ranks allocate/release in lockstep. Only tag bytes previously
+        # restored identically on every rank, outside the replay window.
+        tags = tuple(_restore_tags(cache, spans, pool.page_tokens,
+                                   lease.token_count - pool.window))
         head[0] = lease.token_count
+        head[1], head[2], head[3], head[4] = pool.pt.restore_plan(slot, tags)
     if world > 1:
         dist.broadcast(head, root, group=group)  # gloo: host hit count
-    hit = int(head[0])
+    hit, resident, src, dst, pages = head.tolist()
     if hit == 0:
         return 0
     pool.ensure(slot, hit)
+    if pages:
+        # Scheduler owns the slots through OPEN. Every rank copies its own
+        # immutable prefix into private pages before the regular tail load.
+        for source in pool.sources.values():
+            for bank in (source.ckv_pool, source.index_pool):
+                bank.data[dst:dst+pages].copy_(bank.data[src:src+pages], non_blocking=True)
+        resident += pages * pool.page_tokens
     geom = workspace._geom
     is_npu = workspace._is_npu
     hosts = workspace._ensure_hosts() if rank == 0 else None
     h2d_done = workspace._h2d_done
     pending = [False, False]
     span_idx = 0
-    for chunk_idx, left in enumerate(range(0, hit, workspace.tokens)):
+    for chunk_idx, left in enumerate(range(resident, hit, workspace.tokens)):
         right = min(left + workspace.tokens, hit)
         size = _span_bytes(pool, left, right)
         packet = workspace.device[:size]
@@ -332,4 +356,6 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
             if pending[buf]:
                 h2d_done[buf].synchronize()
     pool.mark_cold(slot, hit)
+    if rank == 0:
+        pool.pt.tag_prefix(slot, tags)
     return hit

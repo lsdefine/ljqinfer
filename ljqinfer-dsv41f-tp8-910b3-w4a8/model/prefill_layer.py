@@ -11,6 +11,7 @@ class PrefillAttention:
         self.layer, self.c, self.w = layer, config, weights
         self.p, self.parallel = f'layers.{layer}.attn', parallel
         self.lin, self.library = Linears(weights, layer), library
+        self.sink = weights[self.p+'.attn_sink'].float().contiguous()
         self.norms = {name: weights[self.p+f'.{name}_norm.weight'] for name in ('q', 'kv')}
 
     def norm(self, x, name):
@@ -51,7 +52,7 @@ class PrefillAttention:
             eps=c['norm_eps'], heads=c['n_heads']//world, head_dim=c['head_dim'],
             index_heads=c['index_n_heads']//world, index_dim=c['index_head_dim'],
             needs_index=view.mode in ('source', 'full', 'reindex'), library=self.library)
-        out = state.attend(self.layer, q, kv, iq, iw, self.w[self.p+'.attn_sink'],
+        out = state.attend(self.layer, q, kv, iq, iw, self.sink,
                            self.parallel, c['index_n_heads'], c['index_topk'])
         return attention_finish(out, freqs, linear=lin, comm=self.parallel,
                                 dtype=x.dtype, library=self.library)

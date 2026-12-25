@@ -30,9 +30,9 @@ __all__ = ["ServiceLayer", "ServiceError", "GenerationResult", "SurfaceParser"]
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_TOKENIZER = os.environ.get(
     "LJQINFER_TOKENIZER",
-    "/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend/tokenizer.json",
+    os.environ.get('MODEL_ROOT', '/path/to/checkpoint') + '/tokenizer.json',
 )
-MODEL_NAME = "deepseek-v41-flash"
+MODEL_NAME = os.environ.get("LJQINFER_MODEL_NAME", "deepseek-v41-flash")
 
 # V4.1 official generate.py terminates on eos_token_id only.
 # Agentic workloads (long reasoning + tool loops) routinely need more than a

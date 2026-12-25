@@ -17,8 +17,8 @@ from model.thinking import ThinkingBudget, validate_budget
 
 
 # Fixed deployment geometry: 8K chunks, 1M context, 1.5M-token physical KV pool.
-CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f_tp8/wcache_1017_nz_v3'
-MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f_tp8/wcache_1214_nz_v3'
+MODEL_ROOT = os.environ.get('MODEL_ROOT', '/path/to/checkpoint')
 RANKS_PER_NODE = 8          # one TP8 engine instance per host
 # Slot capacity & decode graph buckets (user-configurable up to KERNEL_MAX_BATCH).
 # Decode fast paths (attention, W13/W2 direct/padded, BF16 router, indexer)
@@ -34,7 +34,7 @@ if (1 not in DECODE_BATCHES or len(set(DECODE_BATCHES)) != len(DECODE_BATCHES)
     raise ValueError(f'DECODE_BATCHES={DECODE_BATCHES} must be strictly ascending, contain 1, and stay <= SLOTS={SLOTS}')
 if DECODE_BATCHES[-1] != SLOTS:
     DECODE_BATCHES = DECODE_BATCHES + (SLOTS,)
-COLD_NAMESPACE = 'dsv41f-1017-w4a8-tp8'
+COLD_NAMESPACE = 'dsv41f-1214-w4a8-tp8'
 COLD_CACHE_BYTES = 50 << 30
 
 
@@ -1031,7 +1031,7 @@ class RequestTooLong(ValueError):
 
 
 # Same control vocabulary and boarding policy as S:/strategy/decode_worker.py.
-VISION_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+VISION_ROOT = MODEL_ROOT
 OP_STOP, OP_OPEN, OP_STEP, OP_CLOSE, OP_MIGRATE = 0, 1, 2, 3, 5
 # A hand-off is two half operations, one per engine instance, named by the
 # peer *global* rank: the fabric spans hosts even though a shard does not.

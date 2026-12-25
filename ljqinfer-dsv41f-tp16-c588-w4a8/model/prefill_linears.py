@@ -1,4 +1,5 @@
 """Checkpoint naming only: live inputs determine every projection's T."""
+from ops.prefill.token_rows import gather, local_rows
 from ops.prefill.gemm import linear
 
 NAMES = {
@@ -44,24 +45,8 @@ class Linears:
         packed,n = self.packs[key]
         comm = getattr(self, 'token_parallel', None)
         if comm is not None and key == ('wq_a', 'wkv') and len(x) >= 256:
-            m = len(x)
-            if sharded or m % comm.world == 0:
-                xi = x if sharded else x.chunk(comm.world)[comm.rank]
-                local = linear(xi, packed)
-                y = comm.logits(local, out=x.new_empty((len(xi) * comm.world, packed.size(0))))
-            else:
-                share = (m + comm.world - 1) // comm.world
-                lo = min(comm.rank * share, m)
-                hi = min(lo + share, m)
-                valid = hi - lo
-                if valid == share:
-                    xi = x[lo:hi]
-                else:
-                    xi = x.new_zeros((share, x.shape[1]))
-                    if valid:
-                        xi[:valid].copy_(x[lo:hi])
-                local = linear(xi, packed)
-                y = comm.logits(local, out=x.new_empty((share * comm.world, packed.size(0))))[:m]
+            xi = x if sharded else local_rows(x, comm)
+            y = gather(linear(xi, packed), comm, None if sharded else len(x))
         else:
             y = linear(x,packed)
         return y[:,:n].contiguous(), y[:,n:].contiguous()
@@ -73,8 +58,8 @@ class Linears:
         if short in ('c_wkv', 'c_wgate') and self.prefix + NAMES['c_wgate'] + '.weight' in self.weights:
             # Gather FP32 compressor projections in token order before applying carry.
             comm = getattr(self, 'token_parallel', None)
-            if comm is not None and len(x) >= 4096 and len(x) % comm.world == 0:
-                local = projection(self.weights, name, x.chunk(comm.world)[comm.rank].float())
-                return comm.logits(local, out=local.new_empty((len(x), local.size(1))))
+            if comm is not None and len(x) >= 4096:
+                local = projection(self.weights, name, local_rows(x, comm).float())
+                return gather(local, comm, len(x))
             return projection(self.weights, name, x.float())
         return projection(self.weights, name, x)

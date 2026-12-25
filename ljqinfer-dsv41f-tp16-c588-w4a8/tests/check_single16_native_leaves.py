@@ -1,6 +1,6 @@
 """Physical single16 ABI test: exact buffers, canaries, dynamic graph inputs."""
 import ctypes as C, os,sys,torch,torch.distributed as dist
-from ops.tp16_prefill import Parallel16
+from ops.prefill.parallel16 import Parallel16
 from ops.native_lib import library
 from model.decode_engram import engram_resource_specs
 rank=int(os.environ['OMPI_COMM_WORLD_RANK']);dev=torch.device('cuda',rank);torch.cuda.set_device(dev);dist.init_process_group('gloo',init_method='file://'+sys.argv[2],rank=rank,world_size=16);comm=Parallel16();P=C.c_void_p;I=C.c_int
@@ -16,7 +16,7 @@ try:
  torch.cuda.synchronize();dist.barrier()
  from types import SimpleNamespace
  from model.decode_head import NativeDSpark,dspark_resource_specs
- spec=dspark_resource_specs(b,SimpleNamespace(data={}),world=16);assert spec["greedy_gathered"][0]==recv.shape and spec["bias"][0]==(6*b,8080)
+ spec=dspark_resource_specs(b,SimpleNamespace(data={}),world=16);assert spec["greedy_gathered"][0]==(16,max(4,b),2) and spec["bias"][0]==(6*b,8080)
  owner=SimpleNamespace(parallel=comm,resources=dict(bias=z,greedy_partial=tmp,greedy_pair=pair,greedy_gathered=recv,greedy_ids=ids),libs=(lib,lib),comm=comm.comm.value,all_gather=allg.value,batch=b,rank=rank,device=dev)
  def submit():
   assert eng(st,ptr(raw),ptr(scale),ptr(rows),b,rank%2)==0
@@ -33,5 +33,29 @@ try:
   if rank==9:m[0,17]=float('nan')
   for _ in range(30):g.replay()
   s.synchronize();assert ids[:,step].tolist()==[-1,0];g.reset();del g
+ # The fused chain uses a separate 32-byte minimum frame, unlike _greedy.
+ draft=library('libdraft13.so')
+ owner.result=gpu((b,8),ix);owner.slots=b
+ owner.result[:,0]=torch.arange(b,device=dev);owner.result[:,2]=owner.result[:,4]=1
+ chain=gpu((b,6),ix)
+ def guarded(name):
+  size=spec[name][0];n=1
+  for d in size:n*=d
+  buf=gpu((n+16,),f);buf.fill_(191)
+  owner.resources[name]=buf[8:-8].view(size)
+  return buf
+ guards=[guarded(k) for k in ('greedy_pair','greedy_gathered')]
+ owner.resources.update(logits=x,markov_bias=m,ids=chain)
+ torch.cuda.synchronize()
+ with torch.cuda.stream(s):
+  for tok in (0,8080,129279,-1):
+   m.zero_()
+   if tok<0 and rank==9:m[0,17]=float('nan')
+   if rank==tok//8080:m[0,tok%8080]=3
+   NativeDSpark._bias_greedy_chain_tp16(owner,step,draft)
+   s.synchronize()
+   assert ids[:,step].tolist()==chain[:,step+1].tolist()==[tok,0]
+   for buf in guards:assert bool((buf[:8]==191).all() and (buf[-8:]==191).all())
+   assert not owner.resources['greedy_gathered'][:,b:].count_nonzero().item()
  torch.cuda.synchronize();dist.barrier();print('LEAVES_OK',rank,flush=True)
 finally:comm.close();dist.destroy_process_group()

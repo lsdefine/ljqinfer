@@ -166,7 +166,8 @@ def dspark_resource_specs(batch, weights, *, world=8):
     add('markov_embed',(batch,256))
     add('markov_bias',(batch,vocab),fp)
     add('greedy_partial',(r,256,2),fp);add('greedy_pair',(r,2),fp)
-    add('greedy_gathered',(world,batch if world==16 else r,2),fp);add('greedy_ids',(batch,6),ix)
+    # TP16 chain gathers a minimum 32-byte frame; pair already has 6*batch rows.
+    add('greedy_gathered',(world,max(4,batch) if world==16 else r,2),fp);add('greedy_ids',(batch,6),ix)
     # Per-layer weights are expanded ONCE at construction, never in hot GEMMs.
     # Routed projections borrow prepared NZ weights; no runtime expansion bank.
     for name, w in weights.data.items():
@@ -367,9 +368,11 @@ class NativeDSpark:
     def _collapse(self,h,pre,w,y):
         self._leaf('dec_hc_norm',(h,pre,w,y),(self.batch,self.eps))
 
-    def _expand(self,x,h,y):
+    def _expand_norm(self, x, h, y, pre, weight, out):
+        from ops.native_lib import library
         r = self.resources
-        self._leaf('dec_hc_expand',(x,h,r['post'],r['comb'],y),(self.batch,))
+        native(library('libdraft13.so'), 'dec_ds_expand_norm',
+               (x,h,r['post'],r['comb'],y,pre,weight,out), self.batch,self.eps)
 
     def _prepare(self):
         if self.closed:
@@ -395,9 +398,9 @@ class NativeDSpark:
         self._prepare()
         self._leaf('dec_ds_lookup',(r['ids'],self.weights['mtp.0.embed.weight'],r['h0']),(b,self.rank,0,0))
         self.parallel.sum(r['h0'])
+        self._collapse(r['h0'],r['pre0'],self._weight('mtp.0.attn_norm.weight'),r['x'])
         for j,w in enumerate(self.windows):
             p, a = f'mtp.{j}', f'mtp.{j}.attn'
-            self._collapse(r['h0'],r['pre0' if j==0 else 'pre2'],self._weight(p+'.attn_norm.weight'),r['x'])
             self._mix(r['h0'],j,'attn',workspace)
             self.operators[j,'qa'](workspace)
             self._rms(r['qa'],self._weight(a+'.q_norm.weight'),r['qn'],1280)
@@ -417,12 +420,15 @@ class NativeDSpark:
             self.operators[j,'ob'](workspace)
             self.parallel.sum(r['attention_sum'])
             self._leaf('dec_tp_cast',(r['attention_sum'],r['attention_out']),(b,))
-            self._expand(r['attention_out'],r['h0'],r['h1'])
-            self._collapse(r['h1'],r['pre1'],self._weight(p+'.ffn_norm.weight'),r['x'])
+            self._expand_norm(r['attention_out'],r['h0'],r['h1'],r['pre1'],
+                              self._weight(p+'.ffn_norm.weight'),r['x'])
             self._mix(r['h1'],j,'ffn',workspace)
             self._moe(j,workspace)
-            self._expand(r['moe_out'],r['h1'],r['h0'])
-        self._collapse(r['h0'],r['pre2'],self._weight('mtp.2.norm.weight'),r['head_norm'])
+            if j == 2:
+                norm, dst = 'mtp.2.norm.weight', r['head_norm']
+            else:
+                norm, dst = f'mtp.{j+1}.attn_norm.weight', r['x']
+            self._expand_norm(r['moe_out'],r['h1'],r['h0'],r['pre2'],self._weight(norm),dst)
         self.operators['head'](workspace)
         if self.parallel.world == 16 and hasattr(self, 'markov_embed_full'):
             from ops.native_lib import library
@@ -478,7 +484,7 @@ class NativeDSpark:
 
     def _bias_greedy_chain_tp16(self, step, lib):
         r = self.resources
-        f = lib.dec_draft_bias_greedy_chain_tp16
+        f = lib.dec_draft_bias_greedy_frame_tp16
         f.argtypes, f.restype = [P]*10 + [U]*5, C.c_int
         f = queued(f, f.argtypes, check_status=True)
         rc = f(P(torch.cuda.current_stream(self.device).cuda_stream),

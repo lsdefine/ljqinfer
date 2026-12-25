@@ -1,6 +1,7 @@
 """GLM-5.3 DFlash2 TP8 sidecar; committed target features are the only KV source.
 Adapted from the GPU140 Qwen DFlash2 execution contract (not native GLM MTP).
 """
+import os
 import json
 from pathlib import Path
 import torch
@@ -10,7 +11,7 @@ from safetensors import safe_open
 from ops.dflash_glm53 import grouped
 from .glm53_mtp_pool import TARGET_LAYERS
 
-DEFAULT_DIR = '/mnt/data2/kw/GLM-5.3-DFlash2'
+DEFAULT_DIR = os.environ.get('GLM53_DRAFT', '/path/to/glm53_draft')
 
 
 def rms(x, weight, eps=1e-5):

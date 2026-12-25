@@ -2,7 +2,8 @@
 set -eo pipefail
 cd "$(dirname "$0")/.."; root=$(pwd -P); R=$root/build/run; LOGS=${LJQINFER_LOG_DIR:-$root/logs}; mkdir -p "$R" "$LOGS"; ENGINE_LOG="$LOGS/engine_serve.log"; FRONT_LOG="$LOGS/api_front.log"; exec 8>"$R/control.lock";flock -n 8 || exit 75
 ENGINE_PORT=62001; FRONT_PORT=${PORT:-8000}; [[ $FRONT_PORT = 8000 ]] || { echo "standard server listens on 8000" >&2; exit 2; }
-export MODEL_ROOT=${MODEL_ROOT:-$HOME/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend} LJQINFER_TOKENIZER=${MODEL_ROOT:-$HOME/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend}/tokenizer.json
+export MODEL_ROOT=${MODEL_ROOT:-/path/to/checkpoint}
+export LJQINFER_TOKENIZER="$MODEL_ROOT/tokenizer.json" LJQINFER_ENGINE_PORT="$ENGINE_PORT"
 py=${PYTHON:-$HOME/py310_maca/bin/python3};export PYTHONPATH="$root:$root/build/pydeps" OMP_NUM_THREADS=1 USE_LIBUV=0 MACA_VISIBLE_DEVICES=0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
 owned(){ local pid;read -r pid < "$R/$1.pid" 2>/dev/null || return 1;[[ $(readlink -f /proc/$pid/cwd) == "$root" ]] && tr '\0' ' ' </proc/$pid/cmdline|grep -Fq -- "$2"; }
 stop_one(){ if owned "$1" "$2";then kill -TERM "$(cat "$R/$1.pid")";for i in $(seq 1 24);do owned "$1" "$2" || return 0;sleep 1;done;return 1;fi; }

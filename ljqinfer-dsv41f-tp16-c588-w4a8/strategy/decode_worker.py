@@ -1,4 +1,4 @@
-"""TP8 generation worker behind server/engine_server.py.
+"""TP16 generation worker behind server/engine_server.py.
 
 Mirrors the S-side strategy.decode_worker boundary: this module owns Engine
 and build(); NativeDecode owns the single target/NativeDSpark execution path.
@@ -205,11 +205,10 @@ class Engine:
         if lease is not None:
             lease.close()
 
-    def bind_scheduler(self, *, eos_id, ctrl, chunk=None):
-        """Startup only, after prefill binding and B1..B4 decode capture.
+    def bind_scheduler(self, *, eos_id, ctrl, exchange_header, chunk=None):
+        """Startup only, after prefill binding and decode capture.
 
-        ctrl is the existing CPU/Gloo rank-0 control group (not an HCCL
-        compute owner). No tokenizer, weights or second engine is constructed.
+        ctrl carries the CPU tensor payloads, not the local command headers.
         Temperature is per row: 0 is greedy, >0 samples in the window.
         """
         import torch
@@ -221,11 +220,11 @@ class Engine:
                 or any(b not in dec.plans or any(getattr(dec.plans[b], g) is None
                        for g in ('graph', 'seed_graph', 'draft_graph'))
                        for b in dec.plans)):
-            raise RuntimeError('capture B1..B4 before attaching the scheduler')
+            raise RuntimeError('capture decode plans before attaching the scheduler')
         if (ctrl is None or str(dist.get_backend(ctrl)).lower() != 'gloo'
                 or dist.get_world_size(ctrl) != RANKS_PER_NODE
                 or dist.get_rank(ctrl) != self.config.rank):
-            raise ValueError('ordered TP8 Gloo control group required')
+            raise ValueError('ordered TP16 Gloo control group required')
         self._bound_compute(self.past)
         chunk = self.prefill_chunk if chunk is None else chunk
         if type(chunk) is not int or not 1 <= chunk <= self.prefill_chunk:
@@ -246,6 +245,7 @@ class Engine:
         self.outbound = {}
         if self.row_cap <= 7:
             raise ValueError('no Q6 headroom')
+        self.exchange_header = exchange_header
         self.hdr = torch.zeros(HEAD + self.max_batch, dtype=torch.int64)
         self.prompt_buf = torch.empty(self.row_cap, dtype=torch.int64)
         self.prefill_logits = torch.empty((1, self.compute.c['vocab_size']),
@@ -295,13 +295,12 @@ class Engine:
 
     def open_row(self, tokens, temp=0.0, thinking_budget_tokens=None, *, images=None, count=0):
         import torch
-        self.validate_request(tokens, 1, temp)
         dec, past = self._bound_decode(self.past), self.past
         if dec.state != 'idle' or not past.free_slots:
             raise RuntimeError('admission requires idle decode and a free slot')
         from model import prefill_trace
         prefill_trace.begin(self.rank, tokens)
-        row = Row(tokens=list(tokens), temp=float(temp),
+        row = Row(tokens=tokens, temp=float(temp),
                   thinking=ThinkingBudget.from_prompt(tokens, thinking_budget_tokens))
         # Rank-0 stream spans, read after the existing final synchronization.
         # They include launch starvation, but exclude inter-chunk cold KV work.
@@ -367,9 +366,7 @@ class Engine:
         try:
             for slot, start in zip(slots, starts):
                 past.ensure(slot, start + Q)
-            # Page-table uploads run on the caller lane, not NativeDecode's
-            # private stream. Publish them before proposal/verification reads.
-            self._sync_rows()
+            # NativeDecode.begin already waits for this producer stream.
             plan = dec.begin(slots=slots, temps=[r.temp for r in rows],
                              history_tokens=[tuple(r.tokens[-3:]) for r in rows],
                              thinking=[r.thinking for r in rows])
@@ -458,18 +455,18 @@ class Engine:
             self.past.image_spans[slot] = tuple(spans)
 
     def command(self, op=None, arg=0, ids=(), temp_milli=0, *, tokens=None, images=None, thinking_budget_tokens=0, meta=None):
-        """One header collective, followed by the operation's ordered payload/work."""
+        """One local command, followed by the operation's ordered payload/work."""
         import torch.distributed as dist
         ts = time.perf_counter()
+        if (op is not None) != (self.rank == 0):
+            raise ValueError('only rank zero supplies the opcode')
         if op is not None:
-            if self.rank != 0 or len(ids) > self.max_batch:
+            if len(ids) > self.max_batch:
                 raise ValueError(f'rank zero publishes at most {self.max_batch} rows')
-            self.hdr.zero_()
-            self.hdr[:HEAD] = self.hdr.new_tensor((op, arg, len(ids), temp_milli,
-                                                       thinking_budget_tokens, len(images.records) if images else 0))
-            for i, rid in enumerate(ids):
-                self.hdr[HEAD+i] = rid
-        dist.broadcast(self.hdr, self.ctrl_root, group=self.ctrl)
+            # Only the counted IDs are read. Fill the CPU header in one pass.
+            self.hdr.numpy()[:HEAD+len(ids)] = (op, arg, len(ids), temp_milli,
+                thinking_budget_tokens, len(images.records) if images else 0, *ids)
+        self.exchange_header(self.hdr)
         te = time.perf_counter()
         op, arg, n, temp_milli, budget, count = self.hdr[:HEAD].tolist()
         if not 0 <= n <= self.max_batch:
@@ -495,7 +492,7 @@ class Engine:
             if tokens is not None:
                 buf.numpy()[:] = tokens
             dist.broadcast(buf, self.ctrl_root, group=self.ctrl)
-            row = self.open_row(buf.tolist(), temp=temp_milli/1000.0,
+            row = self.open_row(tokens if tokens is not None else buf.tolist(), temp=temp_milli/1000.0,
                                 thinking_budget_tokens=budget, images=images, count=count)
             self.rows[ids[0]] = row
             return row
@@ -745,7 +742,7 @@ class Engine:
 
         A closure carries device state only, and every rank of this host reads
         its own ``rows`` when stepping, so the few CPU scalars and the token
-        history must reach all eight of them.  They travel the ctrl group the
+        history must reach every rank.  They travel the ctrl group the
         way OPEN's prompt does -- rank zero is the single source and no rank
         reconstructs bookkeeping from the payload it happened to receive.
         """
@@ -804,15 +801,11 @@ class Engine:
             receipts.append(dict(receipt, rid=rid, tokens=len(meta['tokens'])))
         return receipts
 
-    def admit(self, tokens, max_new, *, emit=None, cancel=None,
-              queue_seconds=0.0, temperature=0.0, images=None, thinking_budget_tokens=None):
-        # Only this CPU-only preflight may reject a request and keep serving.
-        try:
-            limit = self.validate_request(tokens, max_new, temperature)
-            thinking_budget_tokens = validate_budget(thinking_budget_tokens)
-            images = prepare_images(tokens, images)
-        except (ValueError, TypeError, KeyError, OverflowError) as exc:
-            raise RequestRejected(str(exc)) from exc
+    def admit(self, job):
+        """Only QueueStrategy creates jobs; preflight precedes enqueue."""
+        tokens, limit = job.tokens, job.limit
+        emit, cancel = job.out.put, job.out.cancel_handle.flag
+        queue_seconds = time.perf_counter() - job.submitted_at
         page = self.past.page_tokens
         pages = (len(tokens) + limit + Q + page - 1) // page
         if sum(self.reservations.values()) + pages > self.past.pt.n_pages:
@@ -821,8 +814,8 @@ class Engine:
         rid, self.next_id = self.next_id, self.next_id + 1
         self.reservations[rid] = pages
         row = self.command(OP_OPEN, len(tokens), (rid,),
-                           int(round(float(temperature)*1000)), tokens=tokens, images=images,
-                           thinking_budget_tokens=thinking_budget_tokens)
+                           int(job.temperature*1000), tokens=tokens, images=job.images,
+                           thinking_budget_tokens=job.thinking_budget_tokens)
         lane = Lane(rid, row, self.eos_id, limit, emit=emit, cancel=cancel,
                     queue_seconds=queue_seconds, prompt=len(tokens), t0=t0,
                     t1=time.perf_counter())
@@ -883,16 +876,12 @@ class ResultQueue(queue.Queue):
 @dataclass
 class Job:
     tokens: list
-    max_new: int
+    limit: int
     out: ResultQueue
     temperature: float = 0.0
     images: object = None
     thinking_budget_tokens: int = 0
     submitted_at: float = field(default_factory=time.perf_counter)
-
-
-class RequestRejected(ValueError):
-    """CPU preflight failed; no device work or collective was published."""
 
 
 class RequestBusy(Exception):
@@ -934,7 +923,7 @@ class RequestTooLong(ValueError):
 
 
 # Same control vocabulary and boarding policy as S:/strategy/decode_worker.py.
-VISION_ROOT = '/data/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend'
+VISION_ROOT = os.environ.get('MODEL_ROOT', '/path/to/checkpoint')
 OP_STOP, OP_OPEN, OP_STEP, OP_CLOSE, OP_MIGRATE = 0, 1, 2, 3, 5
 # A hand-off is two half operations, one per engine instance, named by the
 # peer *global* rank: the fabric spans hosts even though a shard does not.
@@ -944,7 +933,7 @@ OP_SEND, OP_RECV = 6, 7
 OP_ADOPT = 8
 # Harvest the closures that have landed.  Rank zero names them, because every
 # rank's own fabric finishes at a slightly different instant while ``rows``
-# must stay identical on all eight of them.
+# must stay identical on every rank.
 OP_ARRIVE = 9
 
 # A peer that comes back is a new process: it minted new root infos, so the
@@ -1061,13 +1050,13 @@ class QueueStrategy:
             raise ValueError('input_ids must be a list')
         ids = list(input_ids)
         thinking_budget_tokens = validate_budget(thinking_budget_tokens)
-        self.eng.validate_request(ids, max_new_tokens, temperature)
+        limit = self.eng.validate_request(ids, max_new_tokens, temperature)
         images = prepare_images(ids, images)
         with self.lock:
             if self.failure is not None:
                 raise RuntimeError('generation worker failed') from self.failure
             out = ResultQueue(None, self.jobs.qsize())
-            self.jobs.put(Job(ids, max_new_tokens, out,
+            self.jobs.put(Job(ids, limit, out,
                               temperature=temperature, images=images,
                               thinking_budget_tokens=thinking_budget_tokens))
         return out
@@ -1149,31 +1138,15 @@ def drive(eng, jobs, max_batch):
                                      'stop_reason': 'cancelled', 'decode_steps': 0,
                                      'accepted_tokens': 0})
                     else:
-                        # Request errors are rejected BEFORE publishing an OPEN.
-                        # ValueError during model execution must remain fatal.
-                        try:
-                            eng.validate_request(job.tokens, job.max_new, job.temperature)
-                        except ValueError as exc:
-                            job.out.put({'type': 'error', 'error': repr(exc)})
-                            print('REJECT %s' % exc, flush=True)
-                            boarding.pop(0)
-                            continue
-                        # Keep FIFO head until active decode drains; no cache DMA yet.
-                        if lanes and eng.uncached_tokens(job.tokens, job.images) > 128*1024:
+                        # Only a prompt larger than the guard can exceed it.
+                        if (lanes and len(job.tokens) > 128*1024 and
+                                eng.uncached_tokens(job.tokens, job.images) > 128*1024):
                             break
                         try:
-                            lane = eng.admit(job.tokens, job.max_new,
-                                temperature=job.temperature, images=job.images,
-                                thinking_budget_tokens=job.thinking_budget_tokens,
-                                emit=job.out.put, cancel=job.out.cancel_handle.flag,
-                                queue_seconds=time.perf_counter()-job.submitted_at)
+                            lane = eng.admit(job)
                         except RequestBusy:
                             break
-                        except RequestRejected as exc:
-                            job.out.put({'type': 'error', 'error': str(exc)})
-                            print('REJECT %s' % exc, flush=True)
-                        else:
-                            lanes.append(lane)
+                        lanes.append(lane)
                     boarding.pop(0)
                 if len(lanes) > len(aboard):
                     shut = time.perf_counter()

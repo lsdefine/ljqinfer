@@ -27,6 +27,7 @@ class PrefillModel:
         self.embed, self.head, self.norm = embed, head, norm
         self.targets = frozenset(target_layers)
         self.timing = None
+        self.ced_graph = None
         if [b.layer for b in self.blocks] != list(range(config['n_layers'])):
             raise ValueError('prefill requires every backbone layer in order')
         if not self.targets <= set(range(config['n_layers'])):
@@ -95,10 +96,14 @@ class PrefillModel:
         targets = [tail['features']] if tail['features'].shape[-1] else []
         if self.timing is not None:
             self.timing.mark('ced_layers_20_39')
-        for block in self.blocks[20:]:
-            if block.layer in self.targets:
-                targets.append(h.mean(dim=-2))
-            h, pre = block(h, pre, past=past, slot=slot, start=start, scratch=scratch, image_mask=image_mask)
+        if (self.ced_graph is not None and self.ced_graph.past is past
+                and len(h) == 128 and image_mask is None and self.timing is None):
+            h, pre = self.ced_graph.run(tail, slot, targets)
+        else:
+            for block in self.blocks[20:]:
+                if block.layer in self.targets:
+                    targets.append(h.mean(dim=-2))
+                h, pre = block(h, pre, past=past, slot=slot, start=start, scratch=scratch, image_mask=image_mask)
         if self.timing is not None:
             self.timing.mark('norm_head')
         hidden = r.collapse_norm(h, pre, self.norm, self.c['norm_eps'])
@@ -142,8 +147,11 @@ class PrefillModel:
     @torch.inference_mode()
     def forward(self, tokens, *, past, slot, start, history_tokens=()):
         self._check_past(past)
-        if slot in past.free_slots or slot in past.replay_pending or past.pos[slot] != start:
-            raise ValueError('prefill requires a positioned hot slot')
+        resume = slot in past.replay_pending
+        hit = past.pos[slot]
+        expected = max(0, hit-past.window) if resume else hit
+        if slot in past.free_slots or start != expected or (resume and start+len(tokens) <= hit):
+            raise ValueError('prefill requires a positioned slot and new tokens')
         if len(tokens) == 0:
             raise ValueError('empty prefill chunk')
         if len(history_tokens) != min(start, self.c['engram_max_ngram_size']-1):
@@ -153,7 +161,7 @@ class PrefillModel:
         spans = past.image_spans.get(slot, ())
         h, pre = self._embed(tokens, spans, start)
         image_mask = self._image_mask(spans, start, len(tokens), h.device)
-        scratch = PrefillScratch()
+        scratch = PrefillScratch(append_start=hit if resume else None)
         targets = []
         for block in self.blocks[:20]:
             if block.engram is not None:
@@ -173,12 +181,12 @@ class PrefillModel:
             self.timing.mark('global_kv_and_tail')
         block = self.blocks[20]
         x = r.collapse_norm(h, pre, block.w['layers.20.attn_norm.weight'], self.c['norm_eps'])
-        ck, ik = block.attention.project_global(x, past=past, slot=slot, start=start)
+        ck, ik = block.attention.project_global(x[hit-start:], past=past, slot=slot, start=hit)
         source = past.sources[20]
         if ck is not None:
-            source.write_ckv(slot, start, ck)
-            source.write_index_k(slot, start, ik)
-        self._retain_encoder(past, slot, start, h, pre, targets)
+            source.write_ckv(slot, hit, ck)
+            source.write_index_k(slot, hit, ik)
+        self._retain_encoder(past, slot, start, h, pre, targets, replace=resume)
         if self.timing is not None:
             self.timing.mark('end')
         return PrefillOutput(None, None)

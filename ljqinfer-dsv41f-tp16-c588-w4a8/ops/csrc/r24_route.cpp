@@ -1,4 +1,5 @@
 #include <cmath>
+#include <maca_fp16.h>
 #include <mcr/mc_runtime.h>
 __device__ void sort64(float &a,int &idx,int l){unsigned v=__float_as_uint(a==0?0.f:a);v^=(v>>31)?~0u:0x80000000u; unsigned long long key=((unsigned long long)v<<32)|(384-idx);
 #pragma unroll
@@ -30,20 +31,39 @@ for(int j=4;j;j/=2){b=__shfl_xor_sync(~0ULL,key,j,64);key=(l&j)?min(key,b):max(k
 extern "C" int dec_route(mcStream_t s,const float*x,const float*b,long long*i,float*p,int n,float temp,float scale){shortlist<<<6*n,384,0,s>>>(x,b,i,p,temp,scale);return mcGetLastError();}
 
 // One projection produces [gate, up, router]. Both consumers are independent.
+template<bool Packed>
 __global__ void route_shared_kernel(const unsigned short* x, const float* b,
-    long long* id, float* p, unsigned short* y, int mid, float scale) {
+    long long* id, float* p, unsigned short* y, int mid, float scale, float* xs, int rows) {
     int r = blockIdx.x, t = threadIdx.x, l = t % 64, w = t / 64;
-    x += r * (2 * mid + 384);
     if (blockIdx.y) {
         int j = (blockIdx.y - 1) * 384 + t;
-        if (j >= mid) return;
-        float g = fminf(__uint_as_float(unsigned(x[j]) << 16), 10.f);
-        float u = __uint_as_float(unsigned(x[mid + j]) << 16);
-        float z = g * (1.f / (1.f + expf(-g))) * fmaxf(-10.f, fminf(10.f, u));
-        unsigned a = __float_as_uint(z);
-        y[r * mid + j] = (a + 32767 + ((a >> 16) & 1)) >> 16;
+        int width = Packed ? (mid + 63) & ~63 : mid;
+        if (j >= width) return;
+        unsigned short bf = 0;
+        if (r < rows && j < mid) {
+            const auto* row = x + r * (2 * mid + 384);
+            float g = fminf(__uint_as_float(unsigned(row[j]) << 16), 10.f);
+            float u = __uint_as_float(unsigned(row[mid + j]) << 16);
+            float z = g * (1.f / (1.f + expf(-g))) * fmaxf(-10.f, fminf(10.f, u));
+            unsigned a = __float_as_uint(z);
+            bf = (a + 32767 + ((a >> 16) & 1)) >> 16;
+        }
+        if constexpr (Packed) {
+            // Clipped SwiGLU cannot exceed 100 in magnitude: fp8_pack_x scale is one.
+            // Preserve the BF16 boundary, including signed zeros. Pad M16 and K64.
+            if (!j && r < rows) xs[r] = 1.f;
+            int tile = (j >> 5) * (gridDim.x >> 4) + (r >> 4);
+            int lane = ((j & 12) << 2) | (r & 15);
+            int elem = ((j & 16) >> 2) | (j & 3);
+            reinterpret_cast<__half*>(y)[(tile * 64 + lane) * 8 + elem] =
+                __float2half_rn(__uint_as_float(unsigned(bf) << 16));
+        } else {
+            y[r * mid + j] = bf;
+        }
         return;
     }
+    if (r >= rows) return;
+    x += r * (2 * mid + 384);
     __shared__ unsigned long long v[48];
     __shared__ float orig[384];
     float z = __uint_as_float((unsigned)x[2 * mid + t] << 16);
@@ -77,6 +97,13 @@ extern "C" int dec_route_shared(mcStream_t s, const unsigned short* x, const flo
     long long* id, float* p, unsigned short* y, int rows, int mid, float scale) {
     if (rows < 1 || mid < 1) return -1;
     dim3 grid(rows, 1 + (mid + 383) / 384);
-    route_shared_kernel<<<grid, 384, 0, s>>>(x, b, id, p, y, mid, scale);
+    route_shared_kernel<false><<<grid, 384, 0, s>>>(x, b, id, p, y, mid, scale, nullptr, rows);
+    return mcGetLastError();
+}
+extern "C" int dec_route_shared_xp(mcStream_t s, const unsigned short* x, const float* b,
+    long long* id, float* p, unsigned short* xp, float* xs, int rows, int mid, float scale) {
+    if (rows < 1 || mid < 1 || (mid & 15)) return -1;
+    dim3 grid((rows + 15) & ~15, 1 + (mid + 383) / 384);
+    route_shared_kernel<true><<<grid, 384, 0, s>>>(x, b, id, p, xp, mid, scale, xs, rows);
     return mcGetLastError();
 }

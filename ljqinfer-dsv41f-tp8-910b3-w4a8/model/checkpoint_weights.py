@@ -19,14 +19,21 @@ from .weights import LAYOUT_ABI, placement, prepare_rank, WORLD
 from .wcache import WeightCache, identity
 
 
-DTYPE_BYTES = {'BF16': 2, 'F32': 4, 'I8': 1}
-TORCH_DTYPE = {'BF16': torch.bfloat16, 'F32': torch.float32, 'I8': torch.int8}
+DTYPE_BYTES = {'BF16': 2, 'F32': 4, 'I8': 1, 'F8_E8M0': 1}
+TORCH_DTYPE = {'BF16': torch.bfloat16, 'F32': torch.float32, 'I8': torch.int8,
+               'F8_E8M0': torch.float8_e8m0fnu}
+HOST_CHUNK_ROWS = 1 << 22
 INDEX_NAME = 'quant_model_weights.safetensors.index.json'
 
 
 def digest(path):
     with open(path, 'rb') as f:
-        return hashlib.file_digest(f, 'sha256').hexdigest()
+        if hasattr(hashlib, 'file_digest'):
+            return hashlib.file_digest(f, 'sha256').hexdigest()
+        h = hashlib.sha256()
+        for chunk in iter(lambda: f.read(16 << 20), b''):
+            h.update(chunk)
+        return h.hexdigest()
 
 
 def atomic_json(path, value):
@@ -152,7 +159,7 @@ def rank_accounting(entries, rank):
             size //= WORLD
         category = 'dspark' if name.startswith('mtp.') else (
             'vision' if name.startswith(('vision.', 'aligner.', 'image_')) else 'backbone')
-        if '.experts.' in name and name.endswith('.weight'):
+        if '.experts.' in name and name.endswith('.weight') and entry['dtype'] == 'I8':
             shape = list(entry['shape'])
             if p.kind == 'tp':
                 shape[p.axis] //= WORLD
@@ -324,30 +331,42 @@ def build_host(root, cache_root, identity_path):
                 continue
             filename = identity['source_sha256'] + '.' + name + '.bin'
             path = cache / filename
+            # Released E8M0 exponent scales are stored as exact FP32 powers of
+            # two so every host-table consumer keeps its FP32 [rows,8] ABI.
+            e8m0 = entry['dtype'] == 'F8_E8M0'
+            stored_dtype = 'F32' if e8m0 else entry['dtype']
+            stored_nbytes = entry['nbytes'] * 4 if e8m0 else entry['nbytes']
             # An existing committed manifest is needed to trust an existing file.
             previous = cache / 'host.json'
             old = json.loads(previous.read_text()) if previous.exists() else {}
             record = old.get('tensors', {}).get(name, {})
             if (old.get('source_sha256') == identity['source_sha256']
                     and record.get('file') == filename and path.exists()
-                    and record.get('dtype') == entry['dtype']
-                    and path.stat().st_size == entry['nbytes'] and digest(path) == record.get('sha256')):
+                    and record.get('dtype') == stored_dtype
+                    and record.get('nbytes') == stored_nbytes
+                    and path.stat().st_size == stored_nbytes and digest(path) == record.get('sha256')):
                 manifest['tensors'][name] = record
                 continue
-            tensor = source.raw(name).view(torch.uint8)
-            view = memoryview(tensor.numpy()).cast('B')
+            tensor = source.raw(name)
             sha = hashlib.sha256()
             tmp = path.with_suffix('.building')
             with tmp.open('wb') as output:
-                for start in range(0, len(view), 64 * 1024 * 1024):
-                    block = view[start:start + 64 * 1024 * 1024]
-                    output.write(block)
-                    sha.update(block)
+                if e8m0:
+                    for start in range(0, tensor.shape[0], HOST_CHUNK_ROWS):
+                        block = tensor[start:start + HOST_CHUNK_ROWS].float().contiguous().numpy().tobytes()
+                        output.write(block)
+                        sha.update(block)
+                else:
+                    view = memoryview(tensor.view(torch.uint8).numpy()).cast('B')
+                    for start in range(0, len(view), 64 * 1024 * 1024):
+                        block = view[start:start + 64 * 1024 * 1024]
+                        output.write(block)
+                        sha.update(block)
                 output.flush()
                 os.fsync(output.fileno())
             tmp.replace(path)
             manifest['tensors'][name] = dict(file=filename, shape=entry['shape'],
-                dtype=entry['dtype'], nbytes=entry['nbytes'], sha256=sha.hexdigest())
+                dtype=stored_dtype, nbytes=stored_nbytes, sha256=sha.hexdigest())
             print('HOST_CACHED', name, entry['nbytes'], flush=True)
         check_attestation(root, identity)
         manifest['complete'] = True

@@ -51,7 +51,7 @@ try:
     log('model ready')
 
     from tokenizers import Tokenizer
-    tk = Tokenizer.from_file('/mnt/data/kw/models/DeepSeek-V4-Flash-0731/tokenizer.json')
+    tk = Tokenizer.from_file(os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights') + '/tokenizer.json')
     CLOSE_MARK = '</｜DSML｜tool_calls>'  # closing tag of the tool-call block (verified from c1 prompt)
 
     cur = list(ids)

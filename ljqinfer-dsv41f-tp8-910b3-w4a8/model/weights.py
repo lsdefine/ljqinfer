@@ -181,6 +181,13 @@ def validate_routed_cache(tensors):
         if re.match(r'(?:layers|mtp)\.\d+\.ffn\.experts\.', name):
             raise ValueError('unpacked expert weights cannot enter the NZ cache')
     for stem in stems:
+        if stem.startswith('mtp.') and stem+'.bf16' in tensors:
+            tensor = tensors[stem+'.bf16']
+            expected = (128,576,5120) if stem.endswith('.w13') else (128,5120,288)
+            if (tensor.shape != expected or tensor.dtype != torch.bfloat16 or not tensor.is_contiguous()
+                    or any(n.startswith(stem+'.') and n != stem+'.bf16' for n in tensors)):
+                raise ValueError('invalid BF16 draft cache: '+stem)
+            continue
         experts = 128 if stem.startswith('mtp.') else 384
         k, n = (5120, 576) if stem.endswith('.w13') else (320, 5120)
         for suffix, shape, dtype in (
@@ -218,6 +225,14 @@ def prepare_rank(tensors: dict[str, torch.Tensor], rank: int):
             continue
         result[name] = shard(name, tensor, rank)
     for bank in sorted(banks):
+        first = bank+'.experts.0.w1.weight'
+        if bank.startswith('mtp.') and tensors[first].dtype == torch.bfloat16:
+            # Released Draft is BF16, unlike the target routed INT4 banks.
+            # Preserve published precision and the canonical rank slices.
+            ws = lambda j,i: shard(f'{bank}.experts.{i}.w{j}.weight', tensors[f'{bank}.experts.{i}.w{j}.weight'], rank)
+            result[bank+'.w13.bf16'] = torch.stack([torch.cat((ws(1,i),ws(3,i))) for i in range(128)])
+            result[bank+'.w2.bf16'] = torch.stack([ws(2,i) for i in range(128)])
+            continue
         for suffix, value in pack_experts(tensors, bank, rank).items():
             result[f'{bank}.{suffix}'] = value
     return result

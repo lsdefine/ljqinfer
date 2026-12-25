@@ -4,12 +4,13 @@ Group A sends the same token length with different content; group B grows the
 length by one word each time.  If the graph is the reason, A settles after the
 first request and B never settles.
 """
+import os
 import json
 import urllib.request
 import uuid
 
 URL = "http://127.0.0.1:8000/v1/messages"
-HEAD = {"content-type": "application/json", "x-api-key": "devkey"}
+HEAD = {"content-type": "application/json", "x-api-key": os.environ["OPENAI_API_KEY"]}
 
 
 def ask(text):

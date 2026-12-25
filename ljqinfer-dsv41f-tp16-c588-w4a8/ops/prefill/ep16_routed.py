@@ -1,11 +1,11 @@
-"""Signed HP W4A8. One workspace per serialized prefill lane, shared by its layers."""
+"""One workspace per serialized prefill lane, shared by its layers."""
 import ctypes as C
 from pathlib import Path
 import torch
 
 
 class RoutedWorkspace:
-    def __init__(self, device, capacity, experts, limit, *, compact=False):
+    def __init__(self, device, capacity, experts, limit, *, compact=False, fp4=False):
         if not 1 <= capacity <= 12288 or not 1 <= experts <= 384:
             raise ValueError('invalid routed workspace geometry')
         self.capacity, self.experts = capacity, experts
@@ -16,15 +16,27 @@ class RoutedWorkspace:
         def alloc(shape, dtype):
             return torch.empty(shape, device=device, dtype=dtype)
         self.output = alloc((capacity, 5120), torch.float32)
-        self.buffers = (alloc(3*experts, torch.int32), alloc(rows, torch.int32),
+        self.fp4 = fp4
+        if fp4:
+            if experts != 48 or not compact:
+                raise ValueError('FP4 prefill needs one TP2 bank per board')
+            # Counts, prefix sums, cursors and packed (expert, first, valid) tiles.
+            meta = 3*experts + 1 + 3*((rows+15)//16 + experts)
+            self.buffers = (alloc(meta, torch.int32), alloc(rows, torch.int32),
+                            alloc(rows*1152, torch.float16), alloc(capacity*5120, torch.float16),
+                            alloc(rows*1152, torch.bfloat16), alloc(rows*5120, torch.bfloat16), self.output)
+            lib = 'libep16_fp4_prefill.so'
+        else:
+            lib = 'libep16_compact.so' if compact else 'libep16_routed.so'
+            self.buffers = (alloc(3*experts, torch.int32), alloc(rows, torch.int32),
                         alloc(rows*1152, torch.int8), alloc(rows, torch.float32),
                         alloc(rows*2304, torch.bfloat16), alloc(rows*1152, torch.bfloat16),
                         alloc(rows*5120, torch.bfloat16), self.output)
-        if compact: self.buffers += (alloc(rows*5120,torch.int8),)
+            if compact: self.buffers += (alloc(rows*5120,torch.int8),)
         self.ptrs = tuple(t.data_ptr() for t in self.buffers)
-        self.lib = C.CDLL(str(Path(__file__).resolve().parents[2]/'build'/('libep16_compact.so' if compact else 'libep16_routed.so')))
+        self.lib = C.CDLL(str(Path(__file__).resolve().parents[2]/'build'/lib))
         self.run = self.lib.ep16_routed
-        self.run.argtypes = [C.c_void_p]*(15+int(compact)) + [C.c_int, C.c_int, C.c_float, C.c_void_p, C.c_void_p]
+        self.run.argtypes = [C.c_void_p]*(7+len(self.ptrs)) + [C.c_int, C.c_int, C.c_float, C.c_void_p, C.c_void_p]
         self.run.restype = C.c_int
 
 
@@ -60,8 +72,13 @@ class PackedRouted:
         if e > workspace.experts or self.copies not in (1,2,4) or e != 48*self.copies:
             raise ValueError("invalid contiguous replica bank")
         self.experts = e
-        for t, shape, dtype in zip(self.bank, ((e,5120,288),(e,2304),(e,1152,640),(e,5120)),
-                                   (torch.int32,torch.float32,torch.int32,torch.float32)):
+        if workspace.fp4:
+            shapes = ((48,5898240), (48,184320), (48,2949120), (48,92160))
+            types = (torch.uint8,)*4
+        else:
+            shapes = ((e,5120,288),(e,2304),(e,1152,640),(e,5120))
+            types = (torch.int32,torch.float32,torch.int32,torch.float32)
+        for t, shape, dtype in zip(self.bank, shapes, types):
             if t.shape != shape or t.dtype != dtype or t.device != workspace.output.device or not t.is_contiguous():
                 raise ValueError(f'incompatible {prefix} HP weight: {t.shape}, {t.dtype}, {t.device}')
         self.ptrs = tuple(t.data_ptr() for t in self.bank)
@@ -81,7 +98,7 @@ class PackedRouted:
         rc = (self.vector_run or ws.run)(x.data_ptr(), ids.data_ptr(), probabilities.data_ptr(), *self.ptrs, *ws.ptrs,
                     m, self.experts, self.limit, ws.silu.data_ptr(), stream.cuda_stream)
         if rc:
-            raise RuntimeError(f'routed_w4a8 launch failed: {rc}')
+            raise RuntimeError(f'routed launch failed: {rc}')
         out = ws.output[:m]
         if reduce:
             if before_sum is not None:

@@ -16,7 +16,7 @@ from ops.prefill import residual
 @pytest.mark.parametrize('score', ['sqrtsoftplus', 'sigmoid', 'softmax'])
 def test_mixed_image_route_against_official_forward(monkeypatch, score):
     root = Path(os.environ.get('DSV41_REFERENCE',
-        '/mnt/data/kw/models/DeepSeek-V4.1-Flash/inference'))
+        os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint') + '/inference'))
     source = root / 'model.py'
     if not source.exists():
         pytest.skip('official Gate source unavailable')

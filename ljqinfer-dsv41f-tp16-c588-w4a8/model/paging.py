@@ -22,6 +22,7 @@ class PageTable:
         self._page_ids = torch.empty(self.max_pages, dtype=torch.int64, device="cpu")
         self._page_ids_np = self._page_ids.numpy()
         self._owned = [[] for _ in range(n_slots)]
+        self._tags = [None] * n_pages
         self._free = list(range(n_pages - 1, -1, -1))
 
     def _check_slot(self, slot):
@@ -53,6 +54,42 @@ class PageTable:
                 self._page_ids[:extra], non_blocking=False)
             del self._free[-extra:]
             self._owned[slot].extend(pages)
+            for page in pages:
+                self._tags[page] = None
+
+    def restore_plan(self, slot, tags):
+        """Predict normal allocation. Skip intact pages; copy at most one
+        contiguous run from a live slot. No pages change owners here.
+        Returns (tokens to skip, source page, destination page, page count).
+        """
+        if self.n_alloc(slot) or not tags:
+            return 0, 0, 0, 0
+        n = 0
+        for page, tag in zip(reversed(self._free), tags):
+            if self._tags[page] != tag:
+                break
+            n += 1
+        skip = n * self.page_tokens
+        if n == len(tags) or n == len(self._free):
+            return skip, 0, 0, 0
+        dst = self._free[-1-n]
+        src = count = 0
+        for pages in self._owned:
+            if len(pages) <= n or self._tags[pages[n]] != tags[n]:
+                continue
+            for j in range(n, min(len(tags), len(pages), len(self._free))):
+                if (pages[j] != pages[n] + (j-n) or self._free[-1-j] != dst + (j-n)
+                        or self._tags[pages[j]] != tags[j]):
+                    break
+                if j-n+1 > count:
+                    src, count = pages[n], j-n+1
+            if n + count == len(tags):
+                break
+        return skip, src, dst, count
+
+    def tag_prefix(self, slot, tags):
+        for page, tag in zip(self._owned[slot], tags):
+            self._tags[page] = tag
 
     def release(self, slot):
         self._check_slot(slot)

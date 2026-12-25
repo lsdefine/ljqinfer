@@ -6,9 +6,9 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="gpu only"
 SLOTS, TOKENS, PAGES, PAGE = 4, 16384, 64, 256
 
 
-def _fixture(dtype=torch.bfloat16, ratio=2, dim_a=512, dim_b=128):
+def _fixture(dtype=torch.bfloat16, ratio=2, dim_a=512, dim_b=128, slots=SLOTS):
     from model.paging import PageTable, PagedPool
-    pt = PageTable(SLOTS, TOKENS, PAGES, PAGE, device="cuda")
+    pt = PageTable(slots, TOKENS, PAGES, PAGE, device="cuda")
     a = PagedPool(pt, ratio, dim_a, device="cuda", dtype=dtype)
     b = PagedPool(pt, ratio, dim_b, device="cuda", dtype=dtype)
     return pt, a, b
@@ -57,14 +57,16 @@ def test_zero_count_is_a_noop():
     assert not a.data.any() and not b.data.any()
 
 
-def test_batch_equals_per_slot_writes():
-    """One launch for three requests must land exactly where three separate
-    writes would, including a request that accepted nothing."""
+@pytest.mark.parametrize('width', [3, 8, 9, 16])
+def test_batch_equals_per_slot_writes(width):
+    # Exercise reversed slots, partial accepts, zero accepts and page crossings.
     torch.manual_seed(2)
-    pt, a, b = _fixture()
-    slots, starts, counts, per = (0, 1, 3), (5, 64, 130), (2, 4, 0), 4
+    pt, a, b = _fixture(slots=width)
+    slots, per = tuple(reversed(range(width))), 6
+    starts = tuple(126 + (i % 3) for i in range(width))
+    counts = tuple((6 - i) % 7 for i in range(width))
     for s in slots:
-        pt.ensure(s, 4096)
+        pt.ensure(s, 512)
     ck = torch.randn(len(slots) * per, a.data.shape[2], device="cuda", dtype=a.data.dtype)
     ik = torch.randn(len(slots) * per, b.data.shape[2], device="cuda", dtype=b.data.dtype)
     _publish(pt, a, b, ck, ik, slots, starts, counts)
@@ -81,7 +83,7 @@ def test_batch_equals_per_slot_writes():
 def test_batch_exceeding_the_slot_bound_is_rejected():
     pt, a, b = _fixture()
     pt.ensure(0, 1024)
-    ck = torch.randn(9, a.data.shape[2], device="cuda", dtype=a.data.dtype)
-    ik = torch.randn(9, b.data.shape[2], device="cuda", dtype=b.data.dtype)
-    with pytest.raises(RuntimeError):
-        _publish(pt, a, b, ck, ik, tuple(range(9)), (0,) * 9, (1,) * 9)
+    ck = torch.randn(17, a.data.shape[2], device="cuda", dtype=a.data.dtype)
+    ik = torch.randn(17, b.data.shape[2], device="cuda", dtype=b.data.dtype)
+    with pytest.raises(RuntimeError, match="compiled slot bound"):
+        _publish(pt, a, b, ck, ik, tuple(range(17)), (0,) * 17, (1,) * 17)

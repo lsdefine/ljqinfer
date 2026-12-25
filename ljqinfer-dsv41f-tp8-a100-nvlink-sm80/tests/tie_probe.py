@@ -8,13 +8,14 @@ top two candidates sit a hair apart.  So put that exact row, encoded the way
 the server encodes it, through the same solo channel and see whether the
 engine alone forks or whether only the served path does.
 """
+import os
 import sys
 
 import torch
 import torch.distributed as dist
 from tokenizers import Tokenizer
 
-sys.path.insert(0, '/mnt/data/kw/ljqinfer_dsv41f_tp8')
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from server.encoding_dsv41 import encode_messages  # noqa: E402
 from strategy.decode_worker import MAX_BATCH, WEIGHTS, bootstrap  # noqa: E402

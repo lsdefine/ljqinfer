@@ -32,7 +32,7 @@ import torch
 from model import weights as W
 
 BASE = "/dev/shm/ljqw"
-MODEL = "/mnt/data/kw/models/huihui-ai/Huihui-GLM-5.2-abliterated-GGUF/UD-Q3_K_M"
+MODEL = os.environ.get('GLM52_WEIGHTS', '/path/to/glm52_weights')
 ALIGN = 4096
 CP_NAMES = ("attn_q_b", "attn_k_b", "attn_v_b")
 _DC = {c.__name__: c for c in (W.Attn, W.DenseFFN, W.MoE, W.Layer, W.MTP, W.Weights)}

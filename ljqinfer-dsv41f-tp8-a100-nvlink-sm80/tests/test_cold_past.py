@@ -202,3 +202,86 @@ def test_real_nonoverlap_pooling_after_restore(end):
         assert torch.equal(actual, expected)
     accounted = sum(t.numel() * t.element_size() for values in c.storage.values() for t in values.values())
     assert c.used_bytes == accounted <= c.budget_bytes
+
+
+def test_tp_resident_prefix_across_slots(monkeypatch):
+    import model.cold as cold
+    src, dst = pool(), pool()
+    s = src.alloc()
+    c = ColdCache(fields_for(src), 4_000_000, namespace='tp')
+    tok = tuple(range(384))
+    for n in (128, 256, 384):
+        append(src, s, 128)
+        store_prefix(c, src, s, tok[:n], namespace='tp')
+    packets = []
+    pack = cold.pack_spans
+
+    def observe(*args, **kwargs):
+        packets.append(kwargs['skip'])
+        return pack(*args, **kwargs)
+
+    def restore(slot, n):
+        with c.lookup(tok[:n], namespace='tp') as lease:
+            assert cold.restore_prefix_tp(c, dst, slot, lease, rank=0, world=1, device='cpu') == n
+        replay_hot(dst, slot)
+        if n == 384:
+            equal(src, s, dst, slot)
+        dst.release(slot)
+
+    monkeypatch.setattr(cold, 'pack_spans', observe)
+    a, b = dst.alloc(), dst.alloc()
+    restore(a, 192)
+    restore(b, 384)
+    restore(dst.alloc(), 384)
+    assert packets == [0, 128]  # only complete pages reusable
+    tmp = dst.alloc()
+    dst.ensure(tmp, 1)
+    dst.release(tmp)
+    restore(dst.alloc(), 384)
+    assert packets == [0, 128, 0]
+    with c.lookup(tok + (999,), namespace='tp', trim_tail=128) as lease:
+        assert lease.token_count == 256
+        spans = list(c.spans(lease))
+        assert cold._resident_prefix(c, dst.pt, a, spans, 256)[0] == 256
+        assert cold._resident_prefix(object(), dst.pt, a, spans, 256)[0] == 0
+        assert cold._resident_prefix(c, dst.pt, a, spans[:1]+[(999,128,256)], 256)[0] == 128
+
+
+@pytest.mark.parametrize('hit', [256, 257])
+def test_resume_attention_matches_separate_replay(hit):
+    from model.prefill_attention import attend, PrefillScratch
+    p = pool()
+    a, b = p.alloc(), p.alloc()
+    start, end = hit - p.window, hit + 13
+    for slot in (a, b):
+        p.ensure(slot, end)
+        p.mark_cold(slot, hit)
+    rng = torch.Generator().manual_seed(909)
+    for layer, source in p.sources.items():
+        ratio = source.ratio
+        old, count = hit // ratio, end // ratio
+        ck = torch.randn(count, 4, generator=rng).bfloat16()
+        ik = torch.rand(count, 2, generator=rng).bfloat16()
+        for slot in (a, b):
+            source.write_ckv(slot, 0, ck[:old])
+            source.write_index_k(slot, 0, ik[:old])
+        t = end - start
+        q = torch.randn(t, 1, 4, generator=rng).bfloat16()
+        kv = torch.randn(t, 4, generator=rng).bfloat16()
+        iq = torch.rand(t, 1, 2, generator=rng)
+
+        def run(slot, lo, hi, state):
+            span = slice(lo-start, hi-start)
+            extra = {} if state.read_global_only else dict(compressed=ck[old:], index_keys=ik[old:])
+            return attend(past=p, slot=slot, start=lo, layer=layer, q=q[span], kv=kv[span],
+                          sink=torch.zeros(1), scale=.5, scratch=state, index_q=iq[span],
+                          index_weight=torch.ones(hi-lo, 1), topk=4, **extra)
+
+        p.replay_pending.add(a)
+        tail = run(a, start, hit, PrefillScratch(read_global_only=True, replay_start=start))
+        p.replay_pending.remove(a)
+        fresh = run(a, hit, end, PrefillScratch())
+        joint = run(b, start, end, PrefillScratch(append_start=hit))
+        torch.testing.assert_close(joint, torch.cat((tail, fresh)), rtol=0, atol=0)
+        assert torch.equal(source.ckv(b, end).float(), ck.float())
+        assert torch.equal(source.index_k(b, end).float(), ik.float())

@@ -14,6 +14,7 @@ mxcc -O3 -DGRP=4 -DSPL=4 -DDUAL=1 -DDEDUP=1 -DPREACT=0 -std=c++17 -Iops/csrc -of
 mxcc -O3 -std=c++17 -offload-arch native -x maca -fPIC -shared ops/csrc/r16_ptr.cpp -lmcblas -o build/libr16_ptr.so
 mxcc -O3 -std=c++17 -offload-arch native -x maca -fPIC -shared ops/csrc/r24_route.cpp -o build/libr24_route.so
 mxcc -O3 -std=c++17 -ffp-contract=off -fPIC -shared -x maca ops/csrc/ep16_compact.cpp -o build/libep16_compact.so
+mxcc -O3 -std=c++17 -ffp-contract=off -fPIC -shared -x maca ops/csrc/ep16_fp4_prefill.cpp -o build/libep16_fp4_prefill.so
 mxcc -O3 -DEP16_ORDINAL -std=c++17 -ffp-contract=off -fPIC -shared -x maca ops/csrc/ep16_compact.cpp -o build/libep16_ordinal_prefill.so
 mxcc -O3 -std=c++17 -ffp-contract=off -fPIC -shared -x maca ops/csrc/m13_fixed_project.cpp -o build/libfixed_project.so
 mxcc -O3 -std=c++17 -ffp-contract=off -fPIC -shared -x maca ops/csrc/decode_hc_project.cpp -o build/libhc_project.so
@@ -33,4 +34,5 @@ mxcc -O3 -std=c++17 -Iops/csrc -offload-arch native -x maca -fPIC -shared ops/cs
 mxcc -O3 -std=c++17 -ffp-contract=off -fPIC -shared -x maca ops/csrc/ep16_routed.cpp -o build/libep16_routed.so
 c++ -O3 -march=native -fPIC -shared ops/prefill/host_engram_half.cpp -o build/libengram_half14.so
 "${PYTHON:-$HOME/py310_maca/bin/python3}" -m pip install --disable-pip-version-check --no-index --no-deps --target build/pydeps config/wheels/*.whl
+mxcc -O3 -std=c++17 -ffp-contract=off -fPIC -shared -x maca ops/csrc/fp8_dense.cpp -o build/libfp8_dense.so
 sha256sum build/*.so > build/native.sha256

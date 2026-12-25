@@ -45,11 +45,12 @@ class ChunkResult:
 
 
 class ModelExecution:
-    def __init__(self, compute: ModelCompute, past, *, prefill_chunk_tokens=12288):
+    def __init__(self, compute: ModelCompute, past, *, prefill_chunk_tokens=12288, merge_replay=False):
         if not 1 <= prefill_chunk_tokens <= 12288:
             raise ValueError('prefill chunk size must be 1..12288')
         self.compute, self.past = compute, past
         self.prefill_chunk_tokens = prefill_chunk_tokens
+        self.merge_replay = merge_replay
 
     def replay_prefix(self, slot, prefix_tokens, *, cancel=None):
         """Bounded cold resume; token history is already owned by the caller."""
@@ -91,7 +92,7 @@ class ModelExecution:
             raise PrefillCancelled()
         return output
 
-    def prefill_chunk(self, slot, tokens, *, history_tokens=(), cancel=None):
+    def prefill_chunk(self, slot, tokens, *, history_tokens=(), cancel=None, replay_tokens=()):
         tokens = tuple(tokens)
         if slot in self.past.free_slots or not 0 <= slot < self.past.n_slots:
             raise ValueError('execution requires a live slot')
@@ -99,19 +100,24 @@ class ModelExecution:
             raise ValueError('invalid prefill chunk length')
         if cancel is not None and cancel.is_set():
             raise PrefillCancelled()
-        if slot in self.past.replay_pending:
-            raise RuntimeError('cold Past requires bounded replay before prefill')
         start = self.past.pos[slot]
+        pending = slot in self.past.replay_pending
+        if pending != bool(replay_tokens) or (pending and (
+                not self.merge_replay or len(replay_tokens) != min(start, self.past.window))):
+            raise RuntimeError('cold Past requires bounded replay before prefill')
         end = start + len(tokens)
         if end > self.past.row_cap:
             raise ValueError('maximum sequence length exceeded')
         self.past.ensure(slot, end)
         with torch.inference_mode():
-            output = self.compute.forward(tokens, past=self.past, slot=slot, start=start,
+            output = self.compute.forward(tuple(replay_tokens) + tokens, past=self.past,
+                                          slot=slot, start=start-len(replay_tokens),
                                           history_tokens=tuple(history_tokens))
         if self.past.pos[slot] != start:
             raise RuntimeError('model must not commit Past position')
         if cancel is not None and cancel.is_set():
             raise PrefillCancelled()
+        if pending:
+            self.past.replay_pending.remove(slot)
         self.past.set_pos(slot, end)
         return ChunkResult(start, end, output)

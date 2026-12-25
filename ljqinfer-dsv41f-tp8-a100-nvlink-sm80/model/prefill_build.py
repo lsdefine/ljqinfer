@@ -51,6 +51,9 @@ class PrefillParallel:
         """Sum tensor across ranks; this rank keeps its own row shard."""
         dist.reduce_scatter_tensor(out, tensor, group=self.group)
 
+    def exchange_rows(self, tensor, out):
+        dist.all_to_all_single(out, tensor, group=self.group)
+
     def gather_rows(self, local, out):
         dist.all_gather_into_tensor(out, local, group=self.group)
 
@@ -136,7 +139,7 @@ def build_prefill(config, weights, hasher, host_tables, *, device, length,
     if parallel is not None:
         from ops.prefill.sparse_workspace import Workspace as SparseWorkspace
         sparse_workspace = SparseWorkspace(length, c['n_heads']//world,
-            c['head_dim'], device, c['index_topk'], global_capacity=span)
+            c['head_dim'], device, c['index_topk'], global_capacity=span, paged_only=True)
     routed_workspace = None
     engram_workspace = None
     blocks = []

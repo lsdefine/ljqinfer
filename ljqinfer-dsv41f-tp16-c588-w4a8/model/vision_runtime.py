@@ -57,7 +57,7 @@ def load_vision(root, device, world=16, rank=0, group=None, all_reduce=None):
     if single.exists():
         weight_map = None
     else:
-        weight_map = json.loads((root / WEIGHT_INDEX).read_text())['weight_map']
+        weight_map = json.loads((root / (WEIGHT_INDEX if (root / WEIGHT_INDEX).exists() else 'model.safetensors.index.json')).read_text())['weight_map']
     handles = {}
     def get(name):
         shard = single if weight_map is None else root / weight_map[name]

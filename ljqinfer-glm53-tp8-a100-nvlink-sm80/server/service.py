@@ -26,7 +26,7 @@ from strategy.thinking_budget import validate_budget
 __all__ = ["ServiceLayer", "ServiceError", "GenerationResult", "SurfaceParser"]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TOKENIZER = "/mnt/data2/kw/GLM-5.3-UNCENSORED-FP8/tokenizer.json"
+DEFAULT_TOKENIZER = os.environ.get('GLM53_WEIGHTS', '/path/to/glm53_weights') + '/tokenizer.json'
 DEFAULT_TEMPLATE = os.path.join(HERE, "chat_template.jinja")
 
 # Surface tokens of GLM-5.2, confirmed against GGUF metadata + tokenizer.

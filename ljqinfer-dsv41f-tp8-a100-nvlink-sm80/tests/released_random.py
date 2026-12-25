@@ -2,6 +2,7 @@
 No low-rank stand-ins, expert-count reduction or skipped GEMMs.
 Explicit FP32 diagnostic and released mixed-precision execution.
 """
+import os
 import hashlib
 from functools import lru_cache
 from pathlib import Path
@@ -107,7 +108,7 @@ def released_hasher():
     from tokenizers import Tokenizer
     class Adapter:
         backend_tokenizer = Tokenizer.from_file(str(Path(
-            '/mnt/data/kw/models/DeepSeek-V4.1-Flash/tokenizer.json')))
+            os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint') + '/tokenizer.json')))
         def __len__(self): return self.backend_tokenizer.get_vocab_size()
     return EngramHash(released_config(), Adapter())
 

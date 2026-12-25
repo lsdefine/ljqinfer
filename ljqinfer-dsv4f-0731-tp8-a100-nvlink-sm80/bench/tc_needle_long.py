@@ -20,7 +20,7 @@ from server.encoding_dsv4 import encode_messages
 
 RANK = int(os.environ.get("RANK", "0"))
 N_GEN = 24
-TK = Tokenizer.from_file("/mnt/data/kw/models/DeepSeek-V4-Flash-0731/tokenizer.json")
+TK = Tokenizer.from_file(os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights') + '/tokenizer.json')
 WORDS = ("the quick brown fox jumps over lazy dog while river flows gently through valley and mountain "
          "village people trade goods at markets under bright sky as children play along dusty road "
          "quietly reading books about history science art music and travel in distant lands").split()

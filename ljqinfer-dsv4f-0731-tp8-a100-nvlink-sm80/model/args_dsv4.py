@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """Real DeepSeek-V4-Flash-0731 ModelArgs, mapped from
-/mnt/data/kw/models/DeepSeek-V4-Flash-0731/config.json (HF keys -> arch.ModelArgs)."""
+$DSV4_WEIGHTS/config.json (HF keys -> arch.ModelArgs)."""
 from .arch import ModelArgs
 
 # 43 main layers + 3 MTP blocks

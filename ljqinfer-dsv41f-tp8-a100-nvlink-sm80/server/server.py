@@ -23,14 +23,14 @@ from server.openai_protocol import (
     completion_response,
     to_service_request,
 )
+from strategy.limits import MAX_TOTAL_TOKENS
 from server.service import MODEL_NAME, ServiceError, ServiceLayer
 
 DEFAULT_HOST = "0.0.0.0"
 DEFAULT_PORT = 8000
 DEFAULT_ENGINE_URL = "http://127.0.0.1:62001"
-API_KEY = "devkey"
+API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
 MAX_OUTPUT_TOKENS = 16384
-MAX_TOTAL_TOKENS = 1024 * 1024
 
 _state: Dict[str, Any] = {"service": None, "config": {}}
 
@@ -44,8 +44,8 @@ async def authorize(authorization: Optional[str] = Header(default=None),
                                                       alias="x-api-key")) -> None:
     """Accept either ``Authorization: Bearer <k>`` or ``x-api-key: <k>``."""
     expected = _expected_key()
-    if expected is None:                      # unset key == open endpoint
-        return
+    if expected is None:
+        raise HTTPException(status_code=503, detail="API authentication not configured")
     supplied = x_api_key
     if not supplied and authorization:
         parts = authorization.split(None, 1)
@@ -69,7 +69,7 @@ async def lifespan(app: FastAPI):
         RemoteStrategy(cfg.get("engine_url", DEFAULT_ENGINE_URL)),
         model_name=cfg.get("model_name", MODEL_NAME),
         max_output_tokens=cfg.get("max_output_tokens", MAX_OUTPUT_TOKENS),
-        max_total_tokens=cfg.get("max_total_tokens", 1024 * 1024))
+        max_total_tokens=cfg.get("max_total_tokens", MAX_TOTAL_TOKENS))
     yield
     _state["service"] = None
 
@@ -174,7 +174,7 @@ async def messages(request: Request):
     layer = _layer()
     try:
         # Reject bad input before contacting the GPU backend or opening SSE.
-        await anyio.to_thread.run_sync(layer.build, body)
+        prepared = await anyio.to_thread.run_sync(layer.build, body)
         if hasattr(layer._strategy, "check_ready"):
             await anyio.to_thread.run_sync(layer._strategy.check_ready)
     except ServiceError as exc:
@@ -184,7 +184,7 @@ async def messages(request: Request):
 
     if not bool(body.get("stream")):
         try:
-            result = await anyio.to_thread.run_sync(layer.generate, body)
+            result = await anyio.to_thread.run_sync(layer.generate_prepared, prepared)
         except ServiceError as exc:
             return _error_response(400, "invalid_request_error", str(exc))
         except Exception as exc:                       # pragma: no cover
@@ -221,7 +221,7 @@ async def messages(request: Request):
     cancel_relay = _CancelRelay()
 
     def _produce() -> None:
-        events = layer.stream(body, on_submit=cancel_relay.bind)
+        events = layer.stream_prepared(prepared, on_submit=cancel_relay.bind)
         try:
             for event in events:
                 anyio.from_thread.run(send.send, _protocol_event(event))
@@ -308,7 +308,7 @@ async def chat_completions(request: Request):
 
     layer = _layer()
     try:
-        await anyio.to_thread.run_sync(layer.build, service_request)
+        prepared = await anyio.to_thread.run_sync(layer.build, service_request)
         if hasattr(layer._strategy, "check_ready"):
             await anyio.to_thread.run_sync(layer._strategy.check_ready)
     except ServiceError as exc:
@@ -318,7 +318,7 @@ async def chat_completions(request: Request):
     if not bool(body.get("stream")):
         try:
             result = await anyio.to_thread.run_sync(
-                layer.generate, service_request)
+                layer.generate_prepared, prepared)
         except ServiceError as exc:
             return _openai_error_response(
                 400, "invalid_request_error", str(exc))
@@ -356,7 +356,7 @@ async def chat_completions(request: Request):
         max_tokens=service_request.get("max_tokens"))
 
     def _produce() -> None:
-        events = layer.stream(service_request, on_submit=cancel_relay.bind)
+        events = layer.stream_prepared(prepared, on_submit=cancel_relay.bind)
         try:
             for event in events:
                 for chunk in adapter.feed(event):

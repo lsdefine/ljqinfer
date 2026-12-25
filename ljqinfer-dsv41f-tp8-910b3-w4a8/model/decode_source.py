@@ -122,16 +122,26 @@ class Source:
             retained[key] = value
             return value
         def canonical_f32(name, key, shape):
+            if str(weights.data[prefix+name].dtype) == 'torch.bfloat16':
+                weight(name, shape, 'bfloat16')
+                # Immutable FP32 copy made once by owner.weight(), shared across plans.
+                return _check_tensor(p[key], shape, 'float32', device, key)
             value = weight(name, shape, 'float32')
             bound = _check_tensor(p[key], shape, 'float32', device, key)
             if bound.data_ptr() != value.data_ptr():
                 raise ValueError('source FP32 binding must borrow canonical storage: ' + key)
             return value
         # Canonical W8 scale is [N,1], not the old UINT8 block-scale grid.
-        wqa = weight('wq_a.weight', (1280,5120), 'int8')
-        weight('wq_a.scale', (1280,1), 'float32')
-        wiq = weight('indexer.wq_b.weight', (512,1280), 'int8')
-        weight('indexer.wq_b.scale', (512,1), 'float32')
+        if w8_prepared is not None and w8_prepared[prefix+'wq_a'] is weights.data[prefix+'wq_a.weight']:
+            wqa=weight('wq_a.weight',(1280,5120),'bfloat16')
+        else:
+            wqa = weight('wq_a.weight', (1280,5120), 'int8')
+            weight('wq_a.scale', (1280,1), 'float32')
+        if w8_prepared is not None and w8_prepared[prefix+'indexer.wq_b'] is weights.data[prefix+'indexer.wq_b.weight']:
+            wiq=weight('indexer.wq_b.weight',(512,1280),'bfloat16')
+        else:
+            wiq = weight('indexer.wq_b.weight', (512,1280), 'int8')
+            weight('indexer.wq_b.scale', (512,1), 'float32')
         wh = weight('indexer.weights_proj.weight', (4,5120), 'bfloat16')
         canonical_f32('q_norm.weight', 'q_norm', (1280,))
         if borrowed is not None:

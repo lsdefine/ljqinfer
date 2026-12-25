@@ -8,7 +8,7 @@ from strategy.cold_kv import Field
 
 # Header slots for a broadcast hit.  A hit is stored in <=12Ki-token chunks, so
 # even a row_cap-long prefix needs far fewer spans than this.
-_SPAN_CAP = 64
+_SPAN_CAP = 1024
 
 
 def fields_for(pool):
@@ -132,8 +132,8 @@ def _span_bytes(pool, start, end):
                for _, _, dim, dt, r in _geometry(pool))
 
 
-def pack_spans(cache, pool, spans):
-    """Flatten every (span, layer, field) payload into one host byte buffer.
+def pack_spans(cache, pool, spans, *, skip=0, out=None):
+    """Flatten every (span, layer, field) payload into one byte buffer.
 
     The order is span-major, then `_geometry`.  A follower reproduces it from
     the broadcast header alone, so no offset ever crosses the wire.
@@ -141,10 +141,22 @@ def pack_spans(cache, pool, spans):
     parts = []
     for i, start, end in spans:
         for layer, source in pool.sources.items():
-            n = end // source.ratio - start // source.ratio
+            base = start // source.ratio
+            lo = max(start, skip) // source.ratio - base
+            hi = end // source.ratio - base
             for name in ('main_ckv', 'index_k'):
-                row = cache.storage[('sources', layer, name)][i][:n]
+                row = cache.storage[('sources', layer, name)][i][lo:hi]
                 parts.append(row.contiguous().view(torch.uint8).reshape(-1))
+    if out is not None:
+        if out.dtype != torch.uint8 or out.ndim != 1 or sum(x.numel() for x in parts) != out.numel():
+            raise ValueError('packed payload contradicts pool geometry')
+        # HostArena slices are already pinned. DMA directly to the broadcast
+        # packet instead of concatenating 100 MiB at a time in pageable RAM.
+        offset = 0
+        for part in parts:
+            out.narrow(0, offset, part.numel()).copy_(part, non_blocking=True)
+            offset += part.numel()
+        return out
     if not parts:
         return torch.empty(0, dtype=torch.uint8)
     return torch.cat(parts)
@@ -167,12 +179,39 @@ def unpack_into(pool, slot, bounds, packet):
     return off
 
 
+def _resident_prefix(cache, pt, slot, spans, hit):
+    # Under the strategy lock, preview the ordinary LIFO allocation. A page
+    # can cross several clipped backing entries. Match every slice, including
+    # absolute positions; cache-local entry ids are monotonic across clear().
+    # Never tag an incomplete page: append/decode may still write its tail.
+    size = pt.page_tokens
+    if pt.n_alloc(slot):
+        return 0, {}
+    tags, skip, j = {}, 0, 0
+    for k, page in enumerate(reversed(pt._free)):
+        end = (k + 1) * size
+        if end > hit:
+            break
+        parts = []
+        while True:
+            entry, a, b = spans[j]
+            parts.append((entry, max(k * size, a), min(end, b)))
+            if b <= end:
+                j += 1
+            if b >= end:
+                break
+        tags[page] = cache, tuple(parts)
+        if skip == k * size and pt.restored.get(page) == tags[page]:
+            skip = end
+    return skip, tags
+
+
 def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
                       group=None):
     """Restore a cache hit on every rank from a single host->GPU0 transfer.
 
     Rank 0 alone owns the cold cache, which is plain host memory and knows
-    nothing of ranks.  It stages the whole hit into GPU 0 once and broadcasts
+    nothing of ranks.  It stages each group into GPU 0 once and broadcasts
     it over NVLink, so a restore costs one PCIe crossing rather than `world`
     of them.  Followers recover the geometry from a small integer header and
     rebuild byte-identical slices.  The import itself stays per-rank: `ensure`
@@ -188,9 +227,11 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
         spans = tuple(cache.spans(lease)) if lease.ids else ()
         if len(spans) > _SPAN_CAP:
             raise ValueError('hit spans exceed header capacity')
+        skip, tags = _resident_prefix(cache, pool.pt, slot, spans, lease.token_count)
+        spans = tuple(s for s in spans if s[2] > skip)
         head[0], head[1] = lease.token_count, len(spans)
         for j, (_, start, end) in enumerate(spans):
-            head[2 + 2 * j], head[3 + 2 * j] = start, end
+            head[2 + 2 * j], head[3 + 2 * j] = max(start, skip), end
     if world > 1:
         dist.broadcast(head, 0, group=group)     # gloo: host header
     hit, n_spans = int(head[0]), int(head[1])
@@ -198,18 +239,31 @@ def restore_prefix_tp(cache, pool, slot, lease, *, rank, world, device,
         return 0
     bounds = [(int(head[2 + 2 * j]), int(head[3 + 2 * j]))
               for j in range(n_spans)]
-    nbytes = sum(_span_bytes(pool, s, e) for s, e in bounds)
-    if rank == 0:
-        host = pack_spans(cache, pool, spans)
-        if host.numel() != nbytes:
-            raise ValueError('packed payload contradicts pool geometry')
-        packet = host.to(device)
-    else:
-        packet = torch.empty(nbytes, dtype=torch.uint8, device=device)
-    if world > 1:
-        dist.broadcast(packet, 0)                # nccl: payload rides NVLink
+    # A 1M hit cannot be packed as one GPU allocation. Stream bounded groups
+    # of chunks, in the same order on all ranks, before publishing the hit.
     pool.ensure(slot, hit)
-    if unpack_into(pool, slot, bounds, packet) != nbytes:
-        raise ValueError('unpacked payload contradicts pool geometry')
+    if bounds:
+        sizes = [_span_bytes(pool, a, b) for a, b in bounds]
+        batches = [(i, sum(sizes[i:i+4])) for i in range(0, n_spans, 4)]
+        # Reuse one stream-ordered staging area across broadcast groups.
+        scratch = torch.empty(max(n for _, n in batches), dtype=torch.uint8, device=device)
+        try:
+            for first, nbytes in batches:
+                packet = scratch[:nbytes]
+                if rank == 0:
+                    pack_spans(cache, pool, spans[first:first+4], skip=skip, out=packet)
+                if world > 1:
+                    dist.broadcast(packet, 0)        # nccl: payload rides NVLink
+                if unpack_into(pool, slot, bounds[first:first+4], packet) != nbytes:
+                    raise ValueError('unpacked payload contradicts pool geometry')
+        finally:
+            # The owner can close the lease immediately, even on failure.
+            # Never recycle HostArena suballocations with DMA in flight.
+            if rank == 0 and scratch.is_cuda:
+                torch.cuda.current_stream(scratch.device).synchronize()
     pool.mark_cold(slot, hit)
+    # All ranks have now imported identical bytes. Future writes are strictly
+    # append-only; ordinary reallocation consumes these hints even on failure.
+    if rank == 0:
+        pool.pt.restored.update(tags)
     return hit

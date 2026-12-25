@@ -36,7 +36,7 @@ class PrefillAttention:
         if rows is not None:
             state.publish(self.layer, *rows)
 
-    def __call__(self, x, state, *, output_rows=None):
+    def __call__(self, x, state, *, sharded=False):
         c, lin, world = self.c, self.lin, self.parallel.world
         self.end = state.end
         view = state.past.views[self.layer]
@@ -54,4 +54,4 @@ class PrefillAttention:
         out = state.attend(self.layer, q, kv, iq, iw, self.w[self.p+'.attn_sink'],
                            self.parallel, c['index_n_heads'], c['index_topk'])
         return attention_finish(out, freqs, linear=lin, comm=self.parallel,
-                                dtype=x.dtype, library=self.library, output_rows=output_rows)
+                                dtype=x.dtype, library=self.library, sharded=sharded)

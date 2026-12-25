@@ -139,7 +139,7 @@ def main(argv: list[str] | None = None) -> int:
         description="Black-box acceptance suite for a running ljqinfer server")
     parser.add_argument("--base-url", default="http://127.0.0.1:8000")
     parser.add_argument("--api-key",
-                        default="devkey")
+                        default=os.environ["OPENAI_API_KEY"])
     parser.add_argument("--model", default="ljqinfer-glm-5.2")
     parser.add_argument("--timeout", type=float, default=300.0,
                         help="per-request timeout in seconds (default: 300)")

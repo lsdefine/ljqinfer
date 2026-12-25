@@ -63,23 +63,25 @@ class PrefillAttention:
         p = f'layers.{self.layer}.attn'
         view = past.views[self.layer]
         t = len(x)
-        f = self.freqs[start:start+t]
+        f = scratch.ced.f if scratch.ced is not None else self.freqs[start:start+t]
         qr = r.rms(lin(p+'.wq_a', x), w[p+'.q_norm.weight'], eps)
         q = a.rope(lin(p+'.wq_b', qr).unflatten(-1, (c['n_heads']//self.world, d)), f)
         kv = a.fp8_roundtrip(a.rope(r.rms(lin(p+'.wkv', x), w[p+'.kv_norm.weight'], eps), f))
         ck, ik, iq, iw = None, None, None, None
-        if view.mode == 'full' and not scratch.read_global_only:
-            ck, ik = self.project_global(x, past=past, slot=slot, start=start)
-        elif view.mode == 'full' and view.ratio == 2:
+        cut = scratch.append_start - start if scratch.append_start is not None else 0
+        if view.mode == 'full' and view.ratio == 2 and (scratch.read_global_only or cut):
             # Reconstruct only hot ring carry, never complete cached global rows.
             source = past.sources[self.layer]
             ring = 2 * view.ratio
-            tail_start = max(0, t-ring)
-            rows = torch.arange(start+tail_start, start+t, device=x.device) % ring
+            end = cut or t
+            tail_start = max(0, end-ring)
+            rows = torch.arange(start+tail_start, start+end, device=x.device) % ring
             cp = p+'.compressor'
             source.write_res(slot,
-                             lin(cp+'.wkv', x[tail_start:].float()),
-                             lin(cp+'.wgate', x[tail_start:].float()), rows)
+                             lin(cp+'.wkv', x[tail_start:end].float()),
+                             lin(cp+'.wgate', x[tail_start:end].float()), rows)
+        if view.mode == 'full' and not scratch.read_global_only:
+            ck, ik = self.project_global(x[cut:], past=past, slot=slot, start=start+cut)
 
         if view.mode in ('full', 'reindex'):
             ip = p+'.indexer'

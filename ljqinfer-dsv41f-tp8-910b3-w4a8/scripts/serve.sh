@@ -16,28 +16,37 @@ FRONT_PORT=8000
 ENV_SH=/data/apps/ascend-cann9/env.sh
 
 start_engine() {
-  # Vendor env scripts reference optional, unset shell variables.
-  set +u; . "$ENV_SH" || return 1; set -u
-  mkdir -p "$LOGS"
+  # Source once: both the engine and HTTP frontend inherit this environment.
+  set +u; . "$ENV_SH" || return 1
+  export LD_LIBRARY_PATH=${LD_LIBRARY_PATH#/data/apps/cann_compat:}
+  export LJQINFER_TOKENIZER="${MODEL_ROOT:?Set MODEL_ROOT}/tokenizer.json"
+  test -r "$LJQINFER_TOKENIZER" || { echo "missing tokenizer: $LJQINFER_TOKENIZER" >&2; return 1; }
+
+  set -u
+  mkdir -p "$LOGS" || return 1
   cd "$ROOT" || exit 1
   TASK_QUEUE_ENABLE=${LJQ_TQE:-1} OMP_NUM_THREADS=4 OPENBLAS_NUM_THREADS=4 PYTHONPATH="$ROOT" \
     setsid nohup torchrun --nproc_per_node=8 --master_port=29571 \
     -m strategy.decode_worker --role solo > "$ENGINE_LOG" 2>&1 < /dev/null &
+  local engine_pid=$!
   echo "engine launching, log: $ENGINE_LOG"
   for _ in $(seq 1 60); do
     sleep 5
-    grep -q ENGINE_READY "$ENGINE_LOG" && { echo "ENGINE_READY"; return 0; }
+    kill -0 "$engine_pid" 2>/dev/null || break
+    if grep -q ENGINE_READY "$ENGINE_LOG" && curl -fs --max-time 2 "$ENGINE_URL" >/dev/null; then
+      echo ENGINE_READY; return 0
+    fi
   done
   echo "engine failed to report ENGINE_READY; see $ENGINE_LOG"; return 1
 }
 
 start_front() {
-  # Vendor env scripts reference optional, unset shell variables.
-  set +u; . "$ENV_SH" || return 1; set -u
   cd "$ROOT" || exit 1
   PYTHONPATH="$ROOT" setsid nohup python3 -m server.server > "$FRONT_LOG" 2>&1 < /dev/null &
+  local front_pid=$!
   for _ in $(seq 1 20); do
     sleep 2
+    kill -0 "$front_pid" 2>/dev/null || break
     curl -sf -m 2 "http://127.0.0.1:$FRONT_PORT/health" > /dev/null && { echo "front ready on :$FRONT_PORT"; return 0; }
   done
   echo "front-end failed to answer /health; see $FRONT_LOG"; return 1

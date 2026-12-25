@@ -71,6 +71,7 @@ fi
 SRC=${1:?source.cpp required}
 OUT=${2:?output.so required}
 ARCH=dav-c220
+CXXINC=$(ls -d "$A"/tools/hcc/aarch64-target-linux-gnu/include/c++/*/ 2>/dev/null | sort -V | tail -1); CXXINC=${CXXINC%/}
 # Resolve ARCH by directory+file (avoid silent basename collisions across ops/decode and ops/kernels).
 SRC_ABS=$(cd -- "$(dirname -- "$SRC")" && pwd)/$(basename -- "$SRC")
 SRC_DIR=$(basename -- "$(dirname -- "$SRC_ABS")")
@@ -93,7 +94,7 @@ fi
   -I $A/aarch64-linux/tikcpp/tikcfw/impl \
   -I $A/aarch64-linux/tikcpp/tikcfw/interface \
   -I $A/aarch64-linux/ascendc/include/basic_api \
-  -isystem $A/tools/hcc/aarch64-target-linux-gnu/include/c++/7.3.0 -isystem $A/tools/hcc/aarch64-target-linux-gnu/include/c++/7.3.0/aarch64-target-linux-gnu -isystem $A/tools/hcc/aarch64-target-linux-gnu/include -I $A/include \
+  -isystem $CXXINC -isystem $CXXINC/aarch64-target-linux-gnu -isystem $A/tools/hcc/aarch64-target-linux-gnu/include -I $A/include \
   -o "$OUT" "$SRC" \
   -L $A/lib64 -lruntime -lascendcl
 echo "built $OUT"

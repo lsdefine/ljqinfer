@@ -10,6 +10,7 @@ times this, and the script prints both.
   PYTHONPATH=. torchrun --nproc_per_node=8 --master_port=29584 \
       scripts/measure_closure.py
 """
+import os
 import json
 import sys
 from pathlib import Path
@@ -17,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 from strategy import decode_worker as worker
 
-MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+MODEL_ROOT = os.environ.get('MODEL_ROOT', '/path/to/checkpoint')
 LENGTHS = (300, 4200)
 RANKS = 8
 OUT = '/data/logs/closure_size.json'

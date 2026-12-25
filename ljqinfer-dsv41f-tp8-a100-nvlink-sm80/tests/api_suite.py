@@ -3,6 +3,7 @@
 Every case prints one line: PASS/FAIL, latency, and the per-request engine
 counters the service already reports under the "ljqinfer" key.
 """
+import os
 import json
 import time
 import uuid
@@ -10,7 +11,7 @@ import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
-BASE, KEY = "http://127.0.0.1:8000", "devkey"
+BASE, KEY = "http://127.0.0.1:8000", os.environ["OPENAI_API_KEY"]
 MODEL = "ljqinfer-dsv41f"
 RESULTS = []
 

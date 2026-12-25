@@ -111,5 +111,5 @@ TP8 下每个 rank 各有自己的 oob pair，`event.query()` 的完成时刻**�
 - **A22 的 git 不可信**（曾出现 untracked + 旧 commit 导致两机分叉）→ 同步必须
   ssh base64 整文件推送 + md5 两机对齐；任何 py 改动都要同步两机
 - ssh 起后台任务该条 ssh 必挂起但进程已起 → 不要重启，只轮询日志
-- api key 是代码常量 `devkey`；压测需随机 nonce 破 prefix cache
+- 鉴权读取 `OPENAI_API_KEY`；压测需随机 nonce 破 prefix cache
 - 日志 `/data/logs/pd_node{0,1}.log`，服务端口 8001

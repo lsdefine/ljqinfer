@@ -23,7 +23,7 @@ try:
     from model.args_dsv4 import make_args
     from tokenizers import Tokenizer
     arch.init_distributed()
-    tk = Tokenizer.from_file('/mnt/data/kw/models/DeepSeek-V4-Flash-0731/tokenizer.json')
+    tk = Tokenizer.from_file(os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights') + '/tokenizer.json')
     ids = json.load(open('/tmp/c1_ids.json'))
     gold = json.load(open('/tmp/gold_c1_out.json'))
     W = wcache.load('tp8', rank=RANK, verbose=(RANK == 0))

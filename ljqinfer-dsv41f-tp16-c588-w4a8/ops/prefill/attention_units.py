@@ -4,6 +4,7 @@ Inputs/weights are read-only except compressor carries. Results are owned
 current-stream tensors; no cached request addresses. `linear` is a bound
 weight projection callable, `norms` only contains this attention's RMS weights.
 """
+from ops.prefill.token_rows import local_rows, scatter
 import torch
 from . import attention as a, residual as r
 
@@ -16,6 +17,7 @@ def attention_prepare(x, freqs, *, linear, norms, eps, heads, head_dim,
     """
     if getattr(linear, '__module__', '') == 'ops.prefill.parallel16':
         qa, kv_raw = linear(('wq_a', 'wkv'), x, sharded=len(x) != len(freqs))
+        qa, kv_raw = qa[:len(freqs)], kv_raw[:len(freqs)]
     elif hasattr(linear, 'pair'):
         qa, kv_raw = linear.pair('wq_a', 'wkv', x)
     else:
@@ -60,7 +62,7 @@ def source_append(x, *, linear, norm_weight, index_norm_weight, eps, ratio,
     return latent, index
 
 
-def attention_finish(out, freqs, *, linear, comm, dtype, library=None, output_rows=None):
+def attention_finish(out, freqs, *, linear, comm, dtype, library=None, sharded=False):
     """Inverse RoPE, low-rank output projection, FP32 TP sum, output rounding."""
     n = out.shape[0]
     if n >= 1024 and (n & 3) == 0 and out.device.type == 'npu' and getattr(comm, 'world', 1) > 1:
@@ -89,15 +91,15 @@ def attention_finish(out, freqs, *, linear, comm, dtype, library=None, output_ro
         for res, ev_k, s_i, e_i in chunks:
             main.wait_event(ev_k)
             full[s_i:e_i] = res.to(dtype)
-        return full if output_rows is None else full[output_rows]
+        return local_rows(full, comm) if sharded else full
     out = a.rope(out, freqs, inverse=True, library=library)
     projected = linear('wo_a', out.flatten(1))
     result = linear('wo_b', projected)
-    if output_rows is not None and n % comm.world == 0 and comm.world == 16:
-        local = result.new_empty((n // comm.world, result.size(1)), dtype=torch.float32)
-        return comm.scatter(result.float(), out=local).to(dtype)
-    result=result.float();comm.sum(result)
-    return (result if output_rows is None else result[output_rows]).to(dtype)
+    if sharded:
+        return scatter(result, comm).to(dtype)
+    result = result.float()
+    comm.sum(result)
+    return result.to(dtype)
 
 
 # These semantic entry points already encapsulate score tiling/TP and pack/

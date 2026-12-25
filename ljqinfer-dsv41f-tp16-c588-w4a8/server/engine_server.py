@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from contextlib import asynccontextmanager
@@ -110,7 +111,7 @@ def cancel(request_id: str, semantic: bool = False):
 
 # Fixed single-machine deployment: no CLI args, no env switches.
 HOST = "127.0.0.1"
-PORT = 62001
+PORT = int(os.getenv("LJQINFER_ENGINE_PORT", "62001"))
 DEVICES = None
 PREFILL_CHUNK_TOKENS = None
 

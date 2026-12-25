@@ -101,3 +101,19 @@ def test_interior_lease_pins_covering_branch_dependency():
     with c.lookup([1, 2], namespace='test') as gone:
         assert gone.token_count == 0
     assert c.used_bytes == 48
+
+
+def test_shm_empty_compressed_tail():
+    # No shared allocation/free should be attempted for zero complete rows.
+    key = ('k',)
+    c = ColdCache([Field(key, (None, 3), torch.float32)], 1024,
+                  namespace='test', shm=object())
+    with c.lookup([], namespace='test') as lease:
+        with c.prepare(lease, [1]) as plan:
+            plan.write(key, torch.empty(0, 3))
+            i = plan.commit()
+    with c.lookup([1], namespace='test') as lease:
+        assert lease.token_count == 1
+        assert c.storage[key][i].shape == (0, 3)
+        assert c.blocks[i] == () and c.used_bytes == 0
+    c.clear()

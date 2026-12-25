@@ -1,6 +1,6 @@
 # DSpark (MTP) Drafter 设计与已核实事实  (2026-09-13, 调研自官方 inference/model.py + 论文 §2.4.3)
 
-来源真值: /mnt/data/kw/models/DeepSeek-V4.1-Flash/inference/model.py (官方参考实现) 行 1021-1160, 1270-1285;
+来源真值: /path/to/checkpoint/inference/model.py (官方参考实现) 行 1021-1160, 1270-1285;
 配置真值: inference/config.json == model/v41_config.json (已含全部 dspark_* 字段)
 
 ## 1. 参数

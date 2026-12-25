@@ -1,36 +1,9 @@
 """CPU preparation of routed signed INT4 and runtime NPU FRACTAL_NZ adaptation.
 HP physical storage: [E, Kpad/64, N, 32 packed bytes] exposed as int32 [E, Kpad, N//8].
-Standard FRACTAL_NZ storage (910B4-1 / LJQINFER_ROUTED_GMM=nz): identical byte count,
+Standard FRACTAL_NZ storage (runtime): identical byte count,
 exposed as contiguous int8 [E, Kpad, N//2] carrying raw ACL_FORMAT_FRACTAL_NZ bytes.
 """
-import ctypes
-import os
 import torch
-
-_ACL_LIB = None
-
-
-def _acl():
-    global _ACL_LIB
-    if _ACL_LIB is None:
-        _ACL_LIB = ctypes.CDLL('libascendcl.so')
-        _ACL_LIB.aclrtGetSocName.restype = ctypes.c_char_p
-    return _ACL_LIB
-
-
-def _soc_name():
-    try:
-        raw = _acl().aclrtGetSocName()
-        if raw:
-            return raw.decode('utf-8', errors='ignore')
-    except Exception:
-        pass
-    try:
-        if hasattr(torch, 'npu') and torch.npu.is_available():
-            return str(torch.npu.get_device_name(0))
-    except Exception:
-        pass
-    return ''
 
 
 def is_routed_weight(name):
@@ -38,12 +11,7 @@ def is_routed_weight(name):
 
 
 def routed_gmm_mode():
-    mode = os.environ.get('LJQINFER_ROUTED_GMM', 'auto').strip().lower()
-    if mode in ('hp', 'nz'):
-        return mode
-    if mode != 'auto':
-        raise ValueError(f'unsupported LJQINFER_ROUTED_GMM={mode!r} (expected auto|hp|nz)')
-    return 'nz' if '910B4' in _soc_name().upper() else 'hp'
+    return 'nz'
 
 
 def pack_projection(weight, scale):

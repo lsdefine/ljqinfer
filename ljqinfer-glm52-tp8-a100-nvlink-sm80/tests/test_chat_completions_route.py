@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import os
 import json
 
 from fastapi.testclient import TestClient
@@ -55,7 +56,7 @@ def test_auth_and_validation():
     response = client.post("/v1/chat/completions", json={"messages": []})
     assert response.status_code == 401
     response = client.post(
-        "/v1/chat/completions", headers={"Authorization": "Bearer devkey"},
+        "/v1/chat/completions", headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
         json={"model": "x", "messages": [], "n": 2})
     assert response.status_code == 400
     assert response.json()["error"]["type"] == "invalid_request_error"
@@ -63,7 +64,7 @@ def test_auth_and_validation():
 
 def test_blocking_text_and_tool():
     client, fake = _client()
-    headers = {"Authorization": "Bearer devkey"}
+    headers = {"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]}
     response = client.post("/v1/chat/completions", headers=headers, json={
         "model": "ljqinfer-glm-5.2", "messages": [
             {"role": "system", "content": "brief"},
@@ -89,7 +90,7 @@ def test_blocking_text_and_tool():
 def test_streaming_sse():
     client, _ = _client()
     with client.stream("POST", "/v1/chat/completions",
-                       headers={"x-api-key": "devkey"}, json={
+                       headers={"x-api-key": os.environ["OPENAI_API_KEY"]}, json={
                            "model": "ljqinfer-glm-5.2", "stream": True,
                            "stream_options": {"include_usage": True},
                            "messages": [{"role": "user", "content": "hi"}]}) as response:

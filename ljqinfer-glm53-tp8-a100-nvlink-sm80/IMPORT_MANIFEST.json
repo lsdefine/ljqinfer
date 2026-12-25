@@ -1,6 +1,6 @@
 {
-  "source_host": "node09",
-  "source_path": "/mnt/data/kw/ljqinfer_glm53_tp8",
+  "source_host": "A100 TP8",
+  "source_path": ".",
   "source_commit": "33227221986f1ae5b6c848016f489f888c53b81e",
   "source_history_messages": 86,
   "archive_policy": "Runtime/build source and required assets only; excludes tests, reports and development docs.",
@@ -46,7 +46,7 @@
       "git_mode": "100644"
     },
     "model/glm53_dflash.py": {
-      "sha256": "bcd1c28360f3409fd41c5317cea0d9efc85380de83ad8216b46c1a70cfd434e6",
+      "sha256": "e7528a49addf9a4107cbbee451e1d4bb6b6aacd393458d7785641465620af675",
       "git_mode": "100644"
     },
     "model/glm53_engine.py": {
@@ -114,7 +114,7 @@
       "git_mode": "100755"
     },
     "model/weights.py": {
-      "sha256": "e49d4fc235a366972cf956e735da4be4d3cc20f4dc0cbb63dde4780100238fac",
+      "sha256": "7cda34842f0f74429d54911c88e63bc68df365d1251a392b9fd9a49f33f0dfeb",
       "git_mode": "100644"
     },
     "ops/build_selected.py": {
@@ -382,15 +382,15 @@
       "git_mode": "100644"
     },
     "server/server.py": {
-      "sha256": "22e1f2c8abeb1288e2d978571fa1a76c96709a1c0c0cbb2b4af87434538c636f",
+      "sha256": "57fa001ee780b078cf6fc83f773dcb7727569c9369108f3c47fd361c02f89625",
       "git_mode": "100644"
     },
     "server/service.py": {
-      "sha256": "21bbfb7674b6d606fd502eeccb20cd2ff5279adeaacd3fd09dfba592560a36f9",
+      "sha256": "f6e22d705de3fc808e2a01377716ec81dd85bd84a8574936146a4f11754d21ae",
       "git_mode": "100644"
     },
     "start_tp8_service.sh": {
-      "sha256": "4489e9c7e529a3604624f8c689f09767229e20fc3c93d958840ae6ba45fd6be5",
+      "sha256": "ec57fde39d6185bbe8d9ce6776aab6fcefc69d03f2312d8a22c11ea2d5fab283",
       "git_mode": "100755"
     },
     "strategy/async_writeback.py": {
@@ -402,7 +402,7 @@
       "git_mode": "100644"
     },
     "strategy/cold_kv.py": {
-      "sha256": "86b76ecb467522a8e0b32a6679abfd6bca01b14784db5baa16abb3789e1b4cd7",
+      "sha256": "24893a55242519104e43c3f642899a66a0afa6aa5c74e368bc17a9ed8e67484b",
       "git_mode": "100644"
     },
     "strategy/cold_kv_cache.py": {
@@ -410,7 +410,7 @@
       "git_mode": "100644"
     },
     "strategy/cold_kv_core.py": {
-      "sha256": "4ea13d4028d84c7d85a4ff06b80f0af57d0577e94e83e88387ad0c05be51b730",
+      "sha256": "c04da8114eebad2ed0ce70a3fb475e53290860b8e0b7c0e27f44fe4dda60066d",
       "git_mode": "100644"
     },
     "strategy/glm53_capacity.py": {
@@ -418,11 +418,11 @@
       "git_mode": "100644"
     },
     "strategy/glm53_strategy.py": {
-      "sha256": "c694d8127ac01a96ef05a849abb14c5fe11527e23f6f4964f2e6a73e0e6acc6a",
+      "sha256": "4d2698688e6717cd9454f5643ce56428848a3e616ec4bd66ec24e57411675b9d",
       "git_mode": "100644"
     },
     "strategy/host_arena.py": {
-      "sha256": "8dce9c3ea688a96d64f32d772f7feee26e46fa5b07ef9c34c9b79d34c7915c3e",
+      "sha256": "fa4d67e4cffbdbf5b35cb20ffb9a314a367f95295f4dc3fbb202b3b791d87f2b",
       "git_mode": "100644"
     },
     "strategy/remote_strategy.py": {
@@ -441,5 +441,6 @@
       "sha256": "862f6bb63c6f578379b0b7e8630d950ff0a080ef5ba73e19ffb2061d36da77d6",
       "git_mode": "100644"
     }
-  }
+  },
+  "scope": "Checksums cover published files after deployment redaction."
 }

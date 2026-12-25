@@ -1,4 +1,4 @@
-# V4.1 decode 提速 — 实测账本 (node09:/mnt/data/kw/ljqinfer_dsv41f_tp8)
+# V4.1 decode 提速 — 实测账本 (A100 TP8)
 
 口径: **B1Q6**, TP8, REPLAY_MS median, 每刀均验 LOGITS_EQUAL maxdiff 0。
 

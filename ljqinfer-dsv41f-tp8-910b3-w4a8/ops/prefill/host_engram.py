@@ -13,7 +13,7 @@ from torch.utils.cpp_extension import load
 _library = ctypes.CDLL(load(
     name='ljq_prefill_host_engram',
     sources=[str(Path(__file__).resolve().parents[1] / 'kernels' / 'prefill_host_engram.cpp')],
-    extra_cflags=['-O3', '-std=c++17', '-fopenmp'],
+    extra_cflags=['-O3', '-std=c++20', '-fopenmp'],
     extra_ldflags=['-fopenmp'], is_python_module=False, verbose=False))
 _gather = _library.gather_bf16
 _gather.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int64] * 2

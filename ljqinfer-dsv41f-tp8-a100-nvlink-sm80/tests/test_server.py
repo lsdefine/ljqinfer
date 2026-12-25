@@ -1,7 +1,9 @@
 """Original HTTP/service stack with real V4.1 tokenizer, fake decode events."""
+import os
 import importlib.util
 import json
 from queue import Queue
+from unittest.mock import Mock
 from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
@@ -10,7 +12,7 @@ from server.service import ServiceLayer, ServiceError, SurfaceParser, parse_tool
 from server.encoding_dsv41 import encode_messages, eos_token
 from strategy.remote_strategy import BackendUnavailable
 
-MODEL = Path('/mnt/data/kw/models/DeepSeek-V4.1-Flash')
+MODEL = Path(os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint'))
 
 
 class Handle:
@@ -60,6 +62,7 @@ def test_official_template(layer, effort):
     expected = official.encode_messages(plan['messages'], thinking_mode='thinking',
         drop_thinking=True, reasoning_effort=effort)
     assert layer.render(plan) == expected
+    assert layer.encode(expected) == layer.tokenizer.encode(expected, add_special_tokens=False).ids
     ids, _ = layer.build(req)
     assert layer.tokenizer.decode(ids, skip_special_tokens=False) == expected
     assert layer.stop_ids == {1}
@@ -95,6 +98,8 @@ def test_tool_stream(layer):
 @pytest.mark.parametrize('path', ['/v1/messages', '/v1/chat/completions'])
 @pytest.mark.parametrize('stream', [False, True])
 def test_http(layer, monkeypatch, path, stream):
+    build = Mock(wraps=layer.build)
+    monkeypatch.setattr(layer, "build", build)
     monkeypatch.setitem(server._state, 'service', layer)
     c = TestClient(server.app)
     headers = {'x-api-key': server.API_KEY}
@@ -103,6 +108,7 @@ def test_http(layer, monkeypatch, path, stream):
     assert c.post(path, json=req).status_code == 401
     r = c.post(path, json=req, headers=headers)
     assert r.status_code == 200, r.text
+    build.assert_called_once()
     assert '你好' in r.text
     if stream:
         assert ('message_stop' if path.endswith('messages') else '[DONE]') in r.text
@@ -121,3 +127,35 @@ def test_rpc_unavailable():
         assert c.get('/health').status_code == 503
         assert c.post('/generate', json={}).status_code == 503
         assert c.post('/cancel/gone').json()['state'] == 'already_finished'
+
+
+def test_packed_prompt_rpc(monkeypatch):
+    import struct
+    from types import SimpleNamespace
+    import numpy as np
+
+    seen = []
+
+    def query(ids, limit, temp, **kw):
+        seen.append((ids, limit, temp, kw))
+        q = Queue()
+        q.cancel_handle = Handle()
+        q.put({'type': 'end'})
+        return q
+
+    monkeypatch.setattr(engine_server, 'strategy', SimpleNamespace(query=query))
+    meta = dict(request_id='test', max_new_tokens=7, temperature=0.25)
+    headers = {'Content-Type': 'application/octet-stream'}
+    tokens = [0, 1, 65537, 129279]
+    with TestClient(engine_server.app) as c:
+        r = c.post('/generate/ids', params=meta, headers=headers, content=b'abc')
+        assert r.status_code == 400 and not seen
+        r = c.post('/generate/ids', params=meta, headers=headers,
+                   content=struct.pack('<4i', *tokens))
+        assert r.status_code == 200 and r.json() == {'type': 'end'}
+        ids, limit, temp, kw = seen.pop()
+        assert ids.dtype == np.int32 and ids.flags.writeable and ids.flags.c_contiguous
+        assert (ids.tolist(), limit, temp, kw) == (tokens, 7, 0.25, {})
+        r = c.post('/generate', json=dict(meta, input_ids=tokens, image_payload={'version': 1}))
+        assert r.status_code == 200 and seen.pop() == (tokens, 7, 0.25, {'image_payload': {'version': 1}})
+        assert not engine_server._state['handles']

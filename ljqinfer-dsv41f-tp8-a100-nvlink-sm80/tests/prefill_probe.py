@@ -1,4 +1,5 @@
 """Where does prefill wall time actually go?  One line per request."""
+import os
 import json
 import urllib.request
 import uuid
@@ -14,7 +15,7 @@ def ask(text):
                        "messages": [{"role": "user", "content": text}]}).encode()
     req = urllib.request.Request("http://127.0.0.1:8000/v1/messages", body,
                                  {"content-type": "application/json",
-                                  "x-api-key": "devkey"})
+                                  "x-api-key": os.environ["OPENAI_API_KEY"]})
     with urllib.request.urlopen(req, timeout=300) as r:
         return json.loads(r.read()).get("ljqinfer") or {}
 

@@ -1,7 +1,8 @@
 """Greedy engine: the same sentence must come back the same. Find where it forks."""
+import os
 import json, threading, urllib.request
 
-PORT, KEY = 8000, "devkey"
+PORT, KEY = 8000, os.environ["OPENAI_API_KEY"]
 Q = "Name three colors and explain why each one is calming. Be concise."
 
 

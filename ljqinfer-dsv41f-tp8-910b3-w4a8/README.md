@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash · TP8 · Ascend 910B3 · W4A8
+# DeepSeek-V4.1-Flash · TP8 · Ascend 910B · W4A8
 
 ## 功能
 
@@ -9,19 +9,24 @@
 - OpenAI `/v1/chat/completions`、Anthropic `/v1/messages`，支持普通和流式输出。
 - 图片使用 base64 Data URL。
 - 含图请求与纯文本请求共用主存前缀缓存。按预处理后的图片内容和布局识别图片；替换图片时可复用此前的相同前缀。重放窗口内的图片仍参与视觉编码。
-- 模型名 `deepseek-v41-flash`，默认 API key：`devkey`。
+- 模型名 `deepseek-v41-flash`。启动前设置 `MODEL_ROOT` 指向 1214 W4A8 权重目录，并通过环境变量 `OPENAI_API_KEY` 配置服务和客户端鉴权。
 - 未传 `temperature`（或传 `null`）默认 `1`；显式 `0` 保留贪心，显式 `1` 启用采样，支持 `top_p`（例如0.95）；`top_p=1` 为全分布采样。
 
 ## 运行
 
-环境：Linux/aarch64、8×910B3、CANN、PyTorch/torch_npu，准备模型权重与算子构建产物。
+面向昇腾 910B 系列的八卡参考实现，默认使用 1214 W4A8 权重和 NZ 布局。部署时由 Agent 根据目标机器调整路径、依赖与算子构建，并用实际请求验收。
 
-源部署路径 `/data/ljqinfer_dsv41f_tp8`，模型路径 `/data/models/DeepSeek-V4.1-Flash`。
-使用 `/data/apps/ascend-cann9/bin/python` 所在虚拟环境，按 `model/prefill_build.py`、`ops/decode/build.sh` 准备构建。
+首次部署，在项目目录准备算子与权重缓存：
+
+```bash
+source /data/apps/ascend-cann9/env.sh
+bash ops/decode/build.sh --all
+python3 scripts/prepare_1214_910b.py all
+```
 
 引擎同时支持**单机（P/D 合一）**与**PD 分离**两种形态，由启动脚本选择，互不干扰。
 
-单机：
+单机（依次启动引擎与 API）：
 
 ```bash
 LJQ_TQE=1 bash scripts/serve.sh start
@@ -41,7 +46,7 @@ bash scripts/serve_pd.sh status
 API 端口 `8000`（front 监听 `0.0.0.0`），引擎 RPC `127.0.0.1:62001`；日志位于 `/data/logs/`。
 PD 形态下 `GET /nodes` 返回在线名册与每个 decode 节点的实时空闲槽位，decode 侧通过 `POST /beat` 心跳上报。
 
-## 单机解码修复（44bd3e8）
+## 历史基准：单机解码修复（44bd3e8）
 
 并发请求动态进出，活跃行数落在 1、2、4、8 档之间时，使用能容纳全部请求的最小图，空行不写回。B5～B7 只回放一次 B8，不再递归拆批。
 
@@ -66,7 +71,6 @@ PD 形态下 `GET /nodes` 返回在线名册与每个 decode 节点的实时空�
 - A2-3 TP8，131,072 tokens / 16×8192 chunk：2轮预热、4轮稳态中位 **15.053秒 / 8,707 tok/s**；八卡零分配重试。不含 CED、decode、TTFT。
 - 8000服务实测131,029输入token：prefill **15.064秒 / 8,698 tok/s**，TTFT **15.987秒**。
 - 5分钟服务观察59次主动请求全部成功；16项索引边界回归、6项完整生成语义用例通过。此结论不等于与旧实现logits逐位一致。
-- 部署必须使用本机 CANN 9.0.1 + torch/torch_npu 2.10 环境；同步源码同时更新匹配的 AscendC 产物（本轮 `ops/kernels/libhc.so` 已变化）。主机JIT桥接扩展由新源码在本机重建；不拷贝权重/GMM缓存。
 
 ## 历史发布（bbf4569）· PD 分离
 
@@ -114,10 +118,10 @@ A2-2 的冷缓存改动已纳入来源提交 `1f05dd3`：缓存核心与 Torch �
 | A2-1 | 4.131秒 | 15.002秒 | 8,734 tok/s |
 | A2-2 | 4.142秒 | 15.072秒 | 8,693 tok/s |
 
-以上为单次真实API性能观测，不等同于重复独占基准或长期稳定性保证。归档仅保留脱敏API_KEY，其他来源源码逐字节一致；不包含运行.so和模型缓存。
+以上为单次 API 观测，不等同于重复独占基准或长期稳定性保证。归档已脱敏，不含模型缓存。
 
 ## 来源
 
-单机引擎更新至 `9bf4cbb`，保留归档仓统一的 CPU 冷缓存组件和示例 `devkey`；部署前请更换。
+单机引擎更新至 `9bf4cbb`，保留归档仓统一的 CPU 冷缓存组件。
 速度见[主 README](../README.md)（单机验收与历史服务日志分列），578 条开发提交消息见 [GIT_HISTORY.md](GIT_HISTORY.md)。
 归档不含 `.git`、模型权重、`.so` 与运行日志；`config/cluster.json` 与部分自检脚本保留了开发内网地址作为配置范例，部署时按实际改写。

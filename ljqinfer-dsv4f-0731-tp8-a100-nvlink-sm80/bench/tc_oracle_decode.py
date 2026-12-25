@@ -21,7 +21,7 @@ try:
     from model.args_dsv4 import make_args
     from tokenizers import Tokenizer
 
-    tk = Tokenizer.from_file('/mnt/data/kw/models/DeepSeek-V4-Flash-0731/tokenizer.json')
+    tk = Tokenizer.from_file(os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights') + '/tokenizer.json')
     ids = json.load(open('/tmp/c1_ids.json'))
     log(f'prompt {len(ids)} tok; greedy decode {N_GEN} via repeated prefill')
 

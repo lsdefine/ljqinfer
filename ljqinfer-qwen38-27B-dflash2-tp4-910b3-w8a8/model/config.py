@@ -4,11 +4,12 @@ Only immutable model ABI belongs here. Runtime knobs live in EngineConfig so a
 replacement MTP backend does not need to import model internals.
 """
 from __future__ import annotations
+import os
 from dataclasses import dataclass
 from pathlib import Path
 import json
 
-MODEL_DIR = Path("/data/models/Qwen3.8-27B-W8A8")
+MODEL_DIR = Path(os.environ.get('QWEN_WEIGHTS', '/path/to/qwen_weights'))
 TP = 4
 WORLD_SIZE = 4
 DEFAULT_DEVICES = (4, 5, 6, 7)

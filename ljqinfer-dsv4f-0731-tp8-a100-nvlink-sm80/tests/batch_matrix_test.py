@@ -1,4 +1,5 @@
 
+import os
 import json, urllib.request, threading, time, uuid, sys
 
 URL = "http://127.0.0.1:8000/v1/chat/completions"
@@ -24,7 +25,7 @@ def call(name, max_tokens, out, idx):
                        "messages": [{"role": "user", "content": P[name]}],
                        "max_tokens": max_tokens, "temperature": 0}).encode()
     req = urllib.request.Request(URL, data=body, headers={
-        "Content-Type": "application/json", "Authorization": "Bearer devkey"})
+        "Content-Type": "application/json", "Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]})
     t0 = time.perf_counter()
     try:
         r = json.load(urllib.request.urlopen(req, timeout=180))

@@ -4,10 +4,11 @@ This mirrors ljqinfer_tp8/model/config.py at the architecture boundary: model
 geometry and execution-pool constants are explicit code, while checkpoint and
 cache locations remain DSV4-specific.
 """
+import os
 from pathlib import Path
 
 TP = 8
-MODEL_DIR = Path("/mnt/data/kw/models/DeepSeek-V4-Flash-0731")
+MODEL_DIR = Path(os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights'))
 CACHE_DIR = Path("/dev/shm/ljq_dsv4f_tp8")
 CACHE_FORMAT = "ljq-dsv4f-tp8-v1"
 ALIGNMENT = 256

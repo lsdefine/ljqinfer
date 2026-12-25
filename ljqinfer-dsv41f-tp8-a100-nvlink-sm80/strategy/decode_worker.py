@@ -14,6 +14,7 @@ Greedy only (spec decode verifies argmax).
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import queue
@@ -23,6 +24,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import timedelta
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from tokenizers import Tokenizer
@@ -42,7 +44,7 @@ from model.prefill_config import released_config  # noqa: E402
 from model.spec_decode import SpecDecoder  # noqa: E402
 from server.encoding_dsv41 import eos_token  # noqa: E402
 from strategy.cold_kv import ColdCache  # noqa: E402
-from strategy.strategy import Strategy as PrefixFlow  # noqa: E402
+from strategy.strategy import PromptTokens, Strategy as PrefixFlow  # noqa: E402
 from strategy.host_arena import HostArena  # noqa: E402
 
 # Control plane.  One header per collective action: [op, arg, n_rows, *row_ids].
@@ -53,21 +55,18 @@ OP_OPEN, OP_STEP, OP_CLOSE, OP_STOP, OP_IMAGE = 1, 2, 3, 4, 5
 HEAD = 4           # op, arg, row count, temperature in milli-units
 
 
+from strategy.limits import HEADROOM, MAX_BATCH, MAX_SEQ, POOL_TOKENS, WINDOW
+
 # The one deployment this engine is generated for.  A specialised engine has
 # no knobs: every number below is a fact about the model and the machine it
 # was built for, and a constant the code can read beats a flag whose default
 # disagrees with how the thing actually gets launched.
-WEIGHTS = '/mnt/data/kw/models/DeepSeek-V4.1-Flash'
+WEIGHTS = os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint')
 TOKENIZER = WEIGHTS + '/tokenizer.json'
-MAX_BATCH = 4        # rows aboard at once: KV slots and the widest verify graph
-WINDOW = 6           # speculative window
-CHUNK = 12288        # prefill tokens per chunk: the engine's own ceiling,
+CHUNK = 8192         # prefill tokens per chunk: the engine's own ceiling,
                      # so a prompt that fits is one chunk and pays the
                      # per-chunk setup once
-MAX_SEQ = 1 << 20    # positions the model can address
-POOL_TOKENS = 4 << 20  # the paged KV budget, and the real ceiling: a row
-                     # can grow to POOL_TOKENS // MAX_BATCH tokens
-BOARD_GRACE_S = 0.10 # an empty bus waits this long at the stop, so requests
+BOARD_GRACE_S = 0.01 # an empty bus waits this long at the stop, so requests
                      # that arrive together board together instead of each one
                      # stopping the bus for its own prefill
 BOARD_EVERY = 128    # a rolling bus opens its door once every this many rounds:
@@ -78,6 +77,16 @@ COLD_PIN = True      # the arena page-locks its pages once and reuses them, so t
                      # puts a cudaHostAlloc on every write and measured slower
                      # than pageable staging: 0.0202 against 0.0128 s per chunk
 COLD_NS = 'cold'     # one cache, one namespace: no rank appears in the key
+
+def image_keys(tokens, images, patches):
+    """A negative sentinel at the first token separates entire image spans."""
+    keys = list(tokens)
+    for im, x in zip(images, patches, strict=True):
+        h = hashlib.sha256(str((im['grid'], im['llm_grid'], im['length'])).encode())
+        h.update(x)
+        keys[im['start']] = -1 - int.from_bytes(h.digest(), 'big')
+    return tuple(keys)
+
 
 class ImageRejected(ValueError):
     """All ranks rejected an image before entering GPU collectives."""
@@ -110,7 +119,7 @@ class ResultQueue(queue.Queue):
 
 @dataclass
 class Job:
-    tokens: list
+    tokens: np.ndarray
     max_new: int
     out: ResultQueue
     temperature: float = 1.0
@@ -157,6 +166,7 @@ class Lane:
     cancel: object = None
     queue_seconds: float = 0.0
     prompt: int = 0
+    reserved_pages: int = 0
     # The prefill argmax already counts as produced (same convention as
     # bench/spec_generate.py): spec rounds only emit what follows it.
     produced: int = 1
@@ -216,16 +226,17 @@ class Engine:
     flow: object = None
     vision: object = None
 
-    def encode_images(self, payload):
+    def prepare_images(self, tokens, payload):
         from server.image_input import patchify
         phases = {'image_preprocess_seconds': 0.0, 'image_broadcast_seconds': 0.0,
                   'image_encode_seconds': 0.0}
         meta = [None]
-        patches = []
+        patches, keys = [], None
         if self.rank == 0:
             t = time.perf_counter()
             try:
                 patches = [patchify(im) for im in payload['images']]
+                keys = image_keys(tokens, payload['images'], patches)
                 meta[0] = {'images': [{k: v for k, v in im.items() if k not in ('url', 'data')}
                                      for im in payload['images']]}
             except Exception as exc:
@@ -234,8 +245,15 @@ class Engine:
         dist.broadcast_object_list(meta, src=0, group=self.ctrl)
         if 'error' in meta[0]:
             raise ImageRejected(meta[0]['error'])
+        def bind(start):
+            return self.encode_images(meta[0]['images'], patches, phases, start)
+        return keys, bind, phases
+
+    def encode_images(self, images, patches, phases, start):
         spans = []
-        for i, im in enumerate(meta[0]['images']):
+        for i, im in enumerate(images):
+            if im['start'] + im['length'] <= start:
+                continue
             t = time.perf_counter()
             shape = (im['grid'][0]*im['grid'][1], 588)
             x, error = None, None
@@ -258,12 +276,13 @@ class Engine:
             phases['image_encode_seconds'] += time.perf_counter()-t
         if self.rank == 0:
             print('IMAGE_PHASES '+json.dumps(phases), flush=True)
-        return spans, phases
+        return spans
 
-    def open_row(self, tokens, temp=0.0, image_spans=(), image_phases=None):
+    def open_row(self, tokens, temp=0.0, image_spans=(), image_phases=None, *, images=None):
         """Prefill one request and hand back the row that owns its decode state."""
         past = self.past
-        row = Row(tokens=tuple(int(x) for x in tokens), temp=float(temp))
+        ids = tokens if isinstance(tokens, PromptTokens) else tuple(map(int, tokens))
+        row = Row(tokens=ids, temp=float(temp))
         # Phase clock (V4-style): each mark syncs the device so the phase
         # metrics are real wall time, not launch time.  Four syncs per request.
         ph, t = row.phases, time.perf_counter()
@@ -281,14 +300,19 @@ class Engine:
         # used it before.  Every rank runs the same open/close sequence over an
         # identically ordered free list, so all ranks pick the same slot for a
         # row without exchanging a single byte.
+        if images is not None:
+            keys, bind, image_phases = images
         if self.flow is None or image_spans:
+            if images is not None:
+                image_spans = bind(0)
             row.slot = past.alloc()
             start = 0
         else:
             # open() allocates the slot, restores the longest cached prefix
-            # minus the sliding window and replays the hot rings; the chunk
-            # loop below computes only what is left.
-            session = self.flow.open(row.tokens)
+            # minus the ring. For text hits the first step also rebuilds
+            # the hot window; compare load + compute across implementations.
+            session = (self.flow.open(row.tokens) if images is None else
+                       self.flow.open(row.tokens, cache_keys=keys, bind_images=bind))
             row.slot, row.session = session.slot, session
             row.hit_tokens = session.hit_tokens
             start = session.position
@@ -296,6 +320,9 @@ class Engine:
         slot = row.slot
         if image_spans:
             past.image_spans[slot] = image_spans
+        if images is not None:
+            image_spans = past.image_spans.get(slot, ())
+        if image_phases is not None or image_spans:
             ph.update(image_phases or {})
             ph["image_tokens"] = sum(len(x) for _, x in image_spans)
         while start < len(tokens):
@@ -401,10 +428,12 @@ class Engine:
             finally:
                 timer.cancel()
         if op == OP_OPEN:
-            buf = (torch.tensor(list(tokens), dtype=torch.int64)
-                   if tokens is not None else torch.zeros(arg, dtype=torch.int64))
+            # RPC supplies a writable contiguous array. Followers allocate only
+            # the receive buffer. Materialize Python ints once for history/cache.
+            buf = (torch.as_tensor(tokens, dtype=torch.int32, device='cpu')
+                   if tokens is not None else torch.empty(arg, dtype=torch.int32, device='cpu'))
             dist.broadcast(buf, 0, group=self.ctrl)
-            row = self.open_row(buf.tolist(), temp=temp_milli / 1000.0)
+            row = self.open_row(PromptTokens(buf.tolist()), temp=temp_milli / 1000.0)
             self.rows[ids[0]] = row
             return row
         if op == OP_STEP:
@@ -416,12 +445,12 @@ class Engine:
         raise AssertionError('unknown opcode %d' % op)
 
     def _open_image(self, arg, ids, temp_milli, tokens, payload):
-        buf = (torch.tensor(list(tokens), dtype=torch.int64) if tokens is not None
+        buf = (torch.as_tensor(tokens, dtype=torch.int64) if tokens is not None
                else torch.empty(arg, dtype=torch.int64))
         dist.broadcast(buf, 0, group=self.ctrl)
-        spans, phases = self.encode_images(payload)
-        row = self.open_row(buf.tolist(), temp=temp_milli / 1000.0,
-                            image_spans=spans, image_phases=phases)
+        ids_in = buf.tolist()
+        images = self.prepare_images(ids_in, payload)
+        row = self.open_row(ids_in, temp=temp_milli / 1000.0, images=images)
         self.rows[ids[0]] = row
         return row
 
@@ -457,15 +486,15 @@ class Engine:
         # Refuse an oversized prompt before it touches the cache: `board` writes
         # KV straight into the slot's pages, so a prompt that does not fit walks
         # off the end of them and takes every rank down with an illegal access.
-        room = self.row_cap - len(tokens) - self.spec.window - 8
-        if room <= 0:
-            raise RequestTooLong('prompt of %d tokens leaves no room under row_cap=%d'
+        room = self.row_cap - len(tokens) - HEADROOM
+        if max_new > room:
+            raise RequestTooLong('prompt of %d tokens leaves too little room under row_cap=%d'
                                  % (len(tokens), self.row_cap))
         t0 = time.perf_counter()
         rid, row = self.board(tokens, temperature, image_payload)
         torch.cuda.synchronize()
         t1 = time.perf_counter()
-        lane = Lane(rid=rid, row=row, eos_id=self.eos_id, limit=min(max_new, room),
+        lane = Lane(rid=rid, row=row, eos_id=self.eos_id, limit=max_new,
                     emit=emit, cancel=cancel, queue_seconds=queue_seconds,
                     prompt=len(tokens), t0=t0, t1=t1)
         if emit:
@@ -549,14 +578,13 @@ def build(rank, device, ctrl):
                     device=device).configure_default(
         window_dtype=torch.bfloat16, ckv_dtype=torch.bfloat16,
         index_dtype=torch.bfloat16)
-    # No row can pass the pool's per-row share, so that share -- not the
-    # addressable span -- sizes the rope tables and the index scan.
+    # Size rope/index addressing for one row borrowing idle KV pages.
     span = past.row_cap
     hasher.image_spans = past.image_spans
     trunk = build_prefill(c, weights, hasher, tables, device=device,
-                          length=CHUNK, parallel=PrefillParallel(),
+                          length=CHUNK + past.window, parallel=PrefillParallel(),
                           max_position=span)
-    engine = ModelExecution(trunk, past, prefill_chunk_tokens=CHUNK)
+    engine = ModelExecution(trunk, past, prefill_chunk_tokens=CHUNK, merge_replay=True)
     spec_model = build_decode(c, weights, hasher, tables, device=device,
                               window=WINDOW, parallel=PrefillParallel(),
                               max_position=span, batch=MAX_BATCH)
@@ -579,7 +607,9 @@ def build(rank, device, ctrl):
     # ignorant of tensor geometry: it only ever sees a count of bytes.
     cache = (ColdCache(fields_for(past), COLD_BYTES, namespace=COLD_NS,
                        shm=HostArena(COLD_BYTES + (COLD_BYTES >> 4),
-                                     pin_memory=COLD_PIN))
+                                     # Keep synchronous page-lock growth bounded.
+                                     # Largest 8192-row BF16 field is 8 MiB.
+                                     segment_bytes=128 << 20, pin_memory=COLD_PIN))
              if rank == 0 and COLD_BYTES > 0 else None)
     flow = PrefixFlow(engine, cache, namespace=COLD_NS, rank=rank,
                       world=dist.get_world_size() if dist.is_initialized() else 1,
@@ -605,6 +635,17 @@ def build(rank, device, ctrl):
                        slots=tuple(r.slot for r in warm_rows[:b]))
     for r in warm_rows:
         eng.close_row(r)
+    # Capture after eager warmup, before the first external request. Use a
+    # private row: this must not publish synthetic prefixes into ColdCache.
+    from model.ced_graph import CEDGraph
+    slot = past.alloc()
+    try:
+        engine.prefill_chunk(slot, (warm * 128)[:128], history_tokens=())
+        engine.finish_prefill(slot)
+        trunk.ced_graph = CEDGraph(trunk, past, past.prefill_tails[slot])
+        engine.finish_prefill(slot)
+    finally:
+        past.release(slot)
     n, _ = eng.generate(warm, 16)
     torch.cuda.synchronize()
     if rank == 0:
@@ -616,16 +657,21 @@ def serve_rank0(eng, jobs):
     import server.engine_server as es
     from server import engine_server
 
+    vocab_size = released_config()['vocab_size']
+
     class Strategy:
         def query(self, input_ids, max_new_tokens, temperature=1.0, image_payload=None):
-            ids = [int(t) for t in input_ids]
-            if not ids or max_new_tokens <= 0:
+            ids = np.asarray(input_ids)
+            if ids.ndim != 1 or not ids.size or max_new_tokens <= 0:
                 raise ValueError('empty prompt or non-positive max_new_tokens')
-            if len(ids) + 8 + eng.spec.window >= eng.row_cap:
-                raise ValueError('prompt exceeds row_cap %d' % eng.row_cap)
+            if len(ids) + max_new_tokens + HEADROOM > eng.row_cap:
+                raise ValueError('prompt and output exceed row_cap %d' % eng.row_cap)
+            if ids.dtype.kind not in 'iu' or ids.min() < 0 or ids.max() >= vocab_size:
+                raise ValueError('invalid token ID')
+            ids = np.ascontiguousarray(ids, dtype=np.int32)
             if image_payload is not None:
                 from server.image_input import validate_payload
-                validate_payload(ids, image_payload)
+                validate_payload(ids.tolist(), image_payload)
             out = ResultQueue(None, jobs.qsize())
             jobs.put(Job(ids, int(max_new_tokens), out,
                          temperature=float(temperature), image_payload=image_payload))
@@ -681,6 +727,10 @@ def pickup(jobs, room, *, block):
     return riders
 
 
+def page_cost(job, page_tokens):
+    return (len(job.tokens) + job.max_new + HEADROOM + page_tokens - 1) // page_tokens
+
+
 def drive(eng, jobs, max_batch):
     """Rank 0's bus route: pick up whoever is waiting, step everyone aboard one
     round, then drop off the rows that finished.
@@ -693,6 +743,8 @@ def drive(eng, jobs, max_batch):
     afterwards.
     """
     lanes, since_board = [], 0
+    pending = []
+    pt = eng.past.pt
     while True:
         # The door opens for an empty bus, and after that only once every
         # BOARD_EVERY rounds.  Between openings a new request queues: boarding
@@ -700,7 +752,17 @@ def drive(eng, jobs, max_batch):
         if not lanes or since_board >= BOARD_EVERY:
             t0 = time.perf_counter()
             aboard = list(lanes)
-            for job in pickup(jobs, max_batch - len(lanes), block=not lanes):
+            # Reserve the entire generation before OPEN. Hold a deferred
+            # head in FIFO order; no KV allocation is needed until admission.
+            room = max_batch - len(lanes)
+            pending.extend(pickup(jobs, room - len(pending), block=not lanes and not pending))
+            free = pt.n_pages - sum(lane.reserved_pages for lane in lanes)
+            while pending:
+                job = pending[0]
+                need = page_cost(job, pt.page_tokens)
+                if need > free and lanes:
+                    break
+                pending.pop(0)
                 try:
                     lanes.append(eng.admit(job.tokens, job.max_new,
                                            temperature=job.temperature,
@@ -708,6 +770,8 @@ def drive(eng, jobs, max_batch):
                                            emit=job.out.put,
                                            cancel=job.out.cancel_handle.flag,
                                            queue_seconds=time.perf_counter() - job.submitted_at))
+                    lanes[-1].reserved_pages = need
+                    free -= need
                 except (RequestTooLong, ImageRejected) as exc:
                     # The passenger is the problem, not the bus: turn this one
                     # away and keep driving for everybody already aboard.

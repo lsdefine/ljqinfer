@@ -35,7 +35,7 @@ try:
     from server.encoding_dsv4 import encode_messages, parse_message_from_completion_text, eos_token
     arch.init_distributed()
 
-    TK = Tokenizer.from_file('/mnt/data/kw/models/DeepSeek-V4-Flash-0731/tokenizer.json')
+    TK = Tokenizer.from_file(os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights') + '/tokenizer.json')
 
     WEATHER = {"type": "function", "function": {
         "name": "get_weather", "description": "Get current weather of a city",

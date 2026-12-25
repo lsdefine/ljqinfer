@@ -1,4 +1,4 @@
-# DeepSeek-V4.1-Flash · TP16 · MetaX C588 · W4A8
+# DeepSeek-V4.1-Flash · TP16 · MetaX C588 · W4A8 / FP8+FP4
 
 ## 功能
 
@@ -15,8 +15,13 @@
 
 在本实例目录中，使用干净的本地 `build/` 构建。模型权重和 `tokenizer.json` 由 `MODEL_ROOT` 提供，不随仓库分发。
 
+同一构建支持两种 1214 权重。每个 `MODEL_ROOT` 只能包含下列一种索引；切换前先执行 `bash scripts/serve.sh stop`。`LJQINFER_MODEL_NAME` 指定 API 名称，不决定权重格式。
+
+- W4A8（默认）：`quant_model_weights.safetensors.index.json`。
+- 原生 FP8 稠密层 + FP4 专家：`model.safetensors.index.json`。用对应的权重目录替换下例中的 `MODEL_ROOT`，可同时设置 `export LJQINFER_MODEL_NAME=deepseek-v41-flash-hh`。
+
 ```bash
-export MODEL_ROOT="$HOME/models/DeepSeek-V4.1-Flash-1214-w4a8-Ascend"
+export MODEL_ROOT="/path/to/checkpoint"
 export PYTHON="$HOME/py310_maca/bin/python3"
 bash scripts/build.sh
 bash scripts/serve.sh start
@@ -36,7 +41,7 @@ curl -fsS http://127.0.0.1:8000/health
 
 在空闲节点上独占单个 die 运行 [缓存回归](tests/check_gemm_cache.py)，通过 `MACA_VISIBLE_DEVICES` 选择设备，`EXPECTED_PCI` 指定其 PCI 地址。不要与 16-rank 引擎并跑。双流测试覆盖 4,096 种形状，峰值 256 个 Plan；每 512 种形状采样一次，八次剩余显存均为 63,313 MiB。服务验收还须实际调用 `/v1/chat/completions`，不能只检查 `/health`。
 
-## 单机验收（c7a52ed）
+## 单机验收（W4A8，c7a52ed）
 
 温度 1，预填充每项 6 次，取中位数。首 token 从本机策略 RPC 发起计时，不含文本分词与外部 HTTP 网络。
 

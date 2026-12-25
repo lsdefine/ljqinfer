@@ -8,7 +8,7 @@
 // arguments, so nothing has to be staged to the device first.  Staging them
 // through a tensor would cost a pageable H2D copy, and that copy blocks the
 // host until the queued decode work has drained.
-#define LJQ_MAX_SLOTS 8
+#define LJQ_MAX_SLOTS 16
 
 struct CommitPlan {
   int64_t slot[LJQ_MAX_SLOTS];

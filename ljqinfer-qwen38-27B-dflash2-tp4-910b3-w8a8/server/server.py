@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field
 from server.openai_protocol import StreamAdapter, _usage
 from server.service import ServiceError, ServiceLayer
 
-API_KEY = os.environ.get("LJQINFER_API_KEY", "dummy_key")
+API_KEY = os.environ.get("LJQINFER_API_KEY", "")
 MODEL_NAME = os.environ.get("LJQINFER_MODEL_NAME", "qwen3.8-27b")
 ENGINE_URL = os.environ.get("LJQINFER_ENGINE_URL", "http://127.0.0.1:62001")
 HEARTBEAT_SECONDS = float(os.environ.get("LJQINFER_SSE_HEARTBEAT_SECONDS", "15"))

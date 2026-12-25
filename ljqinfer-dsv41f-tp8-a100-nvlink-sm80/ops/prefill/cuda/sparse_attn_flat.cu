@@ -1,7 +1,7 @@
 // v4.1 fused sparse latent attention (prefill).  Ported from the v4 paged
 // tensor-core kernel: 1 block = 1 token, 8 warps, TILE=32 keys staged in
 // shared, V == K (latent MLA), online softmax with a sink denominator.
-// v4.1 differences: flat bank (no paging), explicit `bad` mask instead of
+// v4.1 differences: flat or split paged bank, explicit `bad` mask instead of
 // id<0, prefill only (T >> SM count, so no split-K), fp32 softmax.
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -34,15 +34,14 @@ __global__ __launch_bounds__(NWARP * 32) void sparse_attn_flat_kernel(
     const bf16* __restrict__ q, const bf16* __restrict__ bank,
     const int64_t* __restrict__ idxs, const bool* __restrict__ bad,
     const float* __restrict__ sink, bf16* __restrict__ out, int K, float scale,
-    int nhead) {
-  extern __shared__ char smem[];
-  bf16* kvs = (bf16*)smem;                  // [TILE][LDK]
-  bf16* ps = kvs + TILE * LDK;              // [8][LDP]
+    int nhead, const bf16* pages, const int64_t* table, int rpp, int window) {
+  extern __shared__ __align__(16) char smem[];
+  bf16* buffers = (bf16*)smem;                  // [2][TILE][LDK]
+  bf16* ps = buffers + 2 * TILE * LDK;              // [8][LDP]
   float* spart = (float*)(ps + 8 * LDP);    // [2][8][TILE]
   float* sh_corr = spart + 2 * 8 * TILE;    // [8]
   float* sh_m = sh_corr + 8;                // [8]
   float* sh_l = sh_m + 8;                   // [8]
-  int* ok = (int*)(sh_l + 8);               // [TILE]
 
   const int token = blockIdx.x;
   const int tid = threadIdx.x;
@@ -76,38 +75,47 @@ __global__ __launch_bounds__(NWARP * 32) void sparse_attn_flat_kernel(
   const int64_t* myidx = idxs + (size_t)token * K;
   const bool* mybad = bad + (size_t)token * K;
 
-  for (int kb = 0; kb < K; kb += TILE) {
-    __syncthreads();
+  // Stage the next 32 winners while computing this tile. All warps
+  // resolve the same 32 ids, each warp copies four full rows.
+  auto stage = [&](int kb, int page) {
+    const int k = kb + lane;
+    const bool live = !mybad[k];  // K is a multiple of TILE
+    int row = live ? (int)myidx[k] : 0;
+    const bool paged = pages && k >= window && live;
+    if (paged) row = (int)table[row / rpp] * rpp + row % rpp;
+    unsigned mask = __ballot_sync(0xffffffff, live);
+    unsigned remote = __ballot_sync(0xffffffff, paged);
+#pragma unroll
     for (int slot = w; slot < TILE; slot += NWARP) {
-      const int kk = kb + slot;
-      int good = 0;
-      const bf16* src = nullptr;
-      if (kk < K && !mybad[kk]) {
-        src = bank + myidx[kk] * (size_t)DIM;
-        good = 1;
-      }
+      int ix = __shfl_sync(0xffffffff, row, slot);
+      const bf16* src = ((remote >> slot) & 1 ? pages : bank) + (size_t)ix * DIM;
+      bf16* dst = buffers + (page * TILE + slot) * LDK;
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
-        uint4 v = make_uint4(0, 0, 0, 0);
-        if (good) v = *(const uint4*)(src + j * 256 + lane * 8);
-        *(uint4*)(kvs + slot * LDK + j * 256 + lane * 8) = v;
+        int off = j * 256 + lane * 8;
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" ::
+          "r"((unsigned)__cvta_generic_to_shared(dst + off)), "l"(src + off),
+          "r"(int((mask >> slot) & 1) * 16) : "memory");
       }
-      if (lane == 0) ok[slot] = good;
     }
-    __syncthreads();
-
-    {
-      int any = 0;
-#pragma unroll
-      for (int i = 0; i < TILE; ++i) any |= ok[i];
-      if (!any) continue;
-    }
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    return mask;
+  };
+  unsigned next = K ? stage(0, 0) : 0;
+  for (int kb = 0; kb < K; kb += TILE) {
+    int page = (kb / TILE) & 1;
+    bf16* kvs = buffers + page * TILE * LDK;
+    asm volatile("cp.async.wait_group 0;" ::: "memory");
+    __syncthreads();  // also retire all readers of the previous page
+    unsigned mask = next;
+    if (kb + TILE < K) next = stage(kb + TILE, page ^ 1);
+    if (!mask) continue;
 
     // ---- QK^T : 16(head) x 8(key) x 256(dim half) ----
     {
       float c[4] = {0.f, 0.f, 0.f, 0.f};
       const bf16* kp = kvs + (keybase + gid) * LDK + kg * 256;
-#pragma unroll 4
+#pragma unroll
       for (int ks = 0; ks < 16; ++ks) {
         unsigned a[4] = {qa[ks][0], 0u, qa[ks][1], 0u};
         unsigned b[2];
@@ -123,7 +131,7 @@ __global__ __launch_bounds__(NWARP * 32) void sparse_attn_flat_kernel(
     // ---- online softmax: warp w owns head w, lane = key slot ----
     if (w < 8) {
       float s = -INFINITY;
-      if (ok[lane] && (kb + lane) < K)
+      if ((mask >> lane) & 1)
         s = (spart[w * TILE + lane] + spart[(8 + w) * TILE + lane]) * scale;
       float mx = s;
 #pragma unroll
@@ -154,23 +162,20 @@ __global__ __launch_bounds__(NWARP * 32) void sparse_attn_flat_kernel(
       }
     }
 
-    // ---- PV : 16(head) x 64(dim) x 32(key), V == K ----
+    // ldmatrix transposes four 8x8 blocks into two adjacent B fragments.
 #pragma unroll
-    for (int t = 0; t < 8; ++t) {
-      const int dcol = dimbase + t * 8 + gid;
+    for (int ks = 0; ks < 2; ++ks) {
+      unsigned a[4] = {pk(ps + gid * LDP + ks * 16 + tig * 2), 0u,
+                       pk(ps + gid * LDP + ks * 16 + 8 + tig * 2), 0u};
 #pragma unroll
-      for (int ks = 0; ks < 2; ++ks) {
-        const int k0 = ks * 16;
-        unsigned a[4], b[2];
-        a[0] = pk(ps + gid * LDP + k0 + tig * 2);
-        a[1] = 0u;
-        a[2] = pk(ps + gid * LDP + k0 + 8 + tig * 2);
-        a[3] = 0u;
-        const bf16* vp = kvs + (k0 + tig * 2) * LDK + dcol;
-        b[0] = *(unsigned*)&__halves2bfloat162(vp[0], vp[LDK]);
-        const bf16* vq = vp + 8 * LDK;
-        b[1] = *(unsigned*)&__halves2bfloat162(vq[0], vq[LDK]);
+      for (int t = 0; t < 8; t += 2) {
+        unsigned b[4];
+        auto vp = kvs + (ks * 16 + (lane & 15)) * LDK + dimbase + t * 8 + (lane >> 4) * 8;
+        asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];"
+          : "=r"(b[0]), "=r"(b[1]), "=r"(b[2]), "=r"(b[3])
+          : "r"((unsigned)__cvta_generic_to_shared(vp)));
         mma16816(acc[t], a, b, acc[t]);
+        mma16816(acc[t+1], a, b+2, acc[t+1]);
       }
     }
   }
@@ -189,9 +194,16 @@ __global__ __launch_bounds__(NWARP * 32) void sparse_attn_flat_kernel(
   }
 }
 
-void sparse_attn_flat(at::Tensor q, at::Tensor bank, at::Tensor idxs,
+void sparse_attn_impl(at::Tensor q, at::Tensor bank, at::Tensor idxs,
                       at::Tensor bad, at::Tensor sink, at::Tensor out,
-                      double scale) {
+                      double scale, at::Tensor pages, at::Tensor table, int window) {
+  if (pages.defined()) {
+    TORCH_CHECK(pages.dim() == 3 && pages.size(2) == DIM && pages.size(1) > 0 &&
+                pages.is_contiguous() && pages.scalar_type() == at::kBFloat16 &&
+                table.dim() == 1 && table.scalar_type() == at::kLong && table.is_contiguous() &&
+                pages.device() == q.device() && table.device() == q.device() &&
+                window > 0 && window <= idxs.size(-1), "invalid KV pages");
+  }
   const int h = q.size(1), K = idxs.size(-1), T = q.size(0);
   TORCH_CHECK(q.size(2) == DIM && bank.size(1) == DIM, "latent dim must be 512");
   TORCH_CHECK(h <= 8, "at most 8 heads per rank");
@@ -204,20 +216,30 @@ void sparse_attn_flat(at::Tensor q, at::Tensor bank, at::Tensor idxs,
   TORCH_CHECK(K % TILE == 0, "K must be a multiple of 32");
   TORCH_CHECK(out.size(0) == T && idxs.size(0) == T && bad.size(0) == T,
               "token count mismatch");
-  size_t sm = (size_t)TILE * LDK * 2 + (size_t)8 * LDP * 2 +
-              (2 * 8 * TILE + 24) * 4 + TILE * 4;
+  size_t sm = 2 * TILE * LDK * sizeof(bf16) + (size_t)8 * LDP * 2 +
+              (2 * 8 * TILE + 24) * 4;
   auto st = at::cuda::getCurrentCUDAStream();
-  cudaFuncSetAttribute(sparse_attn_flat_kernel,
-                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm);
+  C10_CUDA_CHECK(cudaFuncSetAttribute(sparse_attn_flat_kernel,
+                       cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
   sparse_attn_flat_kernel<<<T, NWARP * 32, sm, st>>>(
       (const bf16*)q.data_ptr(), (const bf16*)bank.data_ptr(),
       (const int64_t*)idxs.data_ptr(), (const bool*)bad.data_ptr(),
-      (const float*)sink.data_ptr(), (bf16*)out.data_ptr(), K, (float)scale, h);
+      (const float*)sink.data_ptr(), (bf16*)out.data_ptr(), K, (float)scale, h,
+      pages.defined() ? (const bf16*)pages.data_ptr() : nullptr,
+      table.defined() ? table.data_ptr<int64_t>() : nullptr,
+      pages.defined() ? pages.size(1) : 0, window);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void sparse_attn_flat(at::Tensor q, at::Tensor bank, at::Tensor idxs,
+                      at::Tensor bad, at::Tensor sink, at::Tensor out, double scale) {
+  sparse_attn_impl(q, bank, idxs, bad, sink, out, scale, {}, {}, 0);
 }
 
 #ifndef DSV41_NO_PYBIND
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("sparse_attn_paged", &sparse_attn_impl,
+        pybind11::call_guard<pybind11::gil_scoped_release>());
   m.def("sparse_attn_flat", &sparse_attn_flat, "fused sparse latent attention",
         pybind11::call_guard<pybind11::gil_scoped_release>());
 }

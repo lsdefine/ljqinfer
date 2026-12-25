@@ -66,6 +66,7 @@ class WorkspaceRouted:
             n = self.capacity*self.topk
             def bf(*shape):
                 return torch.empty(shape, device=self.device, dtype=torch.bfloat16)
+            self.token_rows = torch.arange(self.capacity, device=self.device)
             self.a = bf(n, self.d)
             self.both = bf(n, 2*self.k)
             self.mid = bf(n, self.k)
@@ -94,7 +95,7 @@ class WorkspaceRouted:
         from ops.decode.fp4_moe_decode import extension as fused_moe_decode
         self.moe_dec = (None if __import__('os').environ.get('V41_MOE_DECODE', '1') == '0'
                         else fused_moe_decode())
-        tiles = self.count + (self.capacity*self.topk)//64 + 2
+        tiles = self.count + (self.capacity*self.topk)//16
         self.tile_e = torch.empty(tiles, dtype=torch.int32, device=self.device)
         self.tile_r0 = torch.empty(tiles, dtype=torch.int32, device=self.device)
         self.tile_rn = torch.empty(tiles, dtype=torch.int32, device=self.device)
@@ -208,7 +209,14 @@ class WorkspaceRouted:
         out.zero_()
         self.calls += 1
         a, both, mid, down = self.a[:rows], self.both[:rows], self.mid[:rows], self.down[:rows]
-        self.chain.gather_quant(x, token, a)
+        # Borrow down before it is live. The FP8 block scales depend on
+        # the input token, not on which expert it is routed to.
+        if self.topk > 1 and len(x) >= 256:
+            quant = down[:len(x)]
+            self.chain.gather_quant(x, self.token_rows[:len(x)], quant)
+            torch.index_select(quant, 0, token, out=a)
+        else:
+            self.chain.gather_quant(x, token, a)
         if self.fused:
             self.fp4.fp4_grouped_gemm_device(
                 a, self.w13_bank.view(count,2*self.k,-1), self.s13_bank.view(count,2*self.k,-1),
@@ -216,7 +224,7 @@ class WorkspaceRouted:
                 self.tile_rn, both)
         else:
             w13 = self.expanded[:count*2*self.k*self.d].view(count,2*self.k,self.d)
-            self.unpack.unpack(self.w13, self.s13, self.lut, w13)
+            self.unpack.unpack_bank(self.w13_bank, self.s13_bank, self.lut, self.rt_counts, w13)
             self.gemm_device(0, a, w13, both)
         self.chain.glu_quant(both, probabilities, token, choice, self.c['swiglu_limit'], mid)
         if self.fused:
@@ -225,7 +233,7 @@ class WorkspaceRouted:
                 self.tile_e, self.tile_r0, self.tile_rn, down)
         else:
             wd = self.expanded[:count*self.d*self.k].view(count,self.d,self.k)
-            self.unpack.unpack(self.w2, self.s2, self.lut, wd)
+            self.unpack.unpack_bank(self.w2_bank, self.s2_bank, self.lut, self.rt_counts, wd)
             self.gemm_device(1, mid, wd, down)
         self.route.scatter_add(down, token, choice, self.rt_offsets[count:count+1],
                                out, self.rt_slot, rows, self.topk)

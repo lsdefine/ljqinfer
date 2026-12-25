@@ -31,13 +31,20 @@ __global__ void scan_kernel(int64_t* __restrict__ blockcount, int nblocks, int c
     counts[e]=tot;
   }
   __syncthreads();
-  // exclusive scan over experts (serial on thread 0 for determinism)
-  if(threadIdx.x==0){
-    int64_t acc=0;
-    for(int j=0;j<count;++j){ sbase[j]=acc; acc+=counts[j]; }
-    for(int j=0;j<count;++j) offsets[j]=sbase[j];
-    offsets[count]=acc;
+  // One thread per expert. Integer prefix sum preserves exact offsets.
+  const int t = threadIdx.x;
+  const int64_t n = t < count ? counts[t] : 0;
+  sbase[t] = n;
+  __syncthreads();
+  for (int step = 1; step < 512; step *= 2) {
+    const int64_t prev = t >= step ? sbase[t - step] : 0;
+    __syncthreads();
+    sbase[t] += prev;
+    __syncthreads();
   }
+  sbase[t] -= n;
+  if (t < count) offsets[t] = sbase[t];
+  if (t == count - 1) offsets[count] = sbase[t] + n;
   __syncthreads();
   for(int e=threadIdx.x;e<count;e+=blockDim.x){
     int64_t acc=sbase[e];
@@ -52,19 +59,27 @@ __global__ void scan_kernel(int64_t* __restrict__ blockcount, int nblocks, int c
 __global__ void place_kernel(const int64_t* __restrict__ ids, int64_t total, int topk,
                              int64_t base, int count, const int64_t* __restrict__ blockbase,
                              int64_t* __restrict__ token, int64_t* __restrict__ choice){
-  extern __shared__ int64_t fill[];
-  for(int e=threadIdx.x;e<count;e+=blockDim.x) fill[e]=blockbase[(int64_t)blockIdx.x*count+e];
+  // 32 ordered warps per tile. One writer per (warp, expert), then a
+  // prefix over earlier warps plus the lane rank within this expert.
+  extern __shared__ unsigned char freq[];
+  const int t = threadIdx.x, lane = t % 32, warp = t / 32;
+  const int64_t i = int64_t(blockIdx.x) * TILE + t;
+  const int64_t id = i < total ? ids[i] - base : -1;
+  const int e = id >= 0 && id < count ? int(id) : -1;
+  for (int j = t; j < 32 * count; j += TILE) freq[j] = 0;
+  const unsigned peers = __match_any_sync(0xffffffff, e);
+  const int prior = __popc(peers & ((1u << lane) - 1));
   __syncthreads();
-  if(threadIdx.x==0){
-    int64_t start=(int64_t)blockIdx.x*TILE, stop=(start+TILE<total?start+TILE:total);
-    for(int64_t i=start;i<stop;++i){
-      int64_t e=ids[i]-base;
-      if(e>=0&&e<count){
-        int64_t p=fill[e]++;
-        token[p]=i/topk; choice[p]=i%topk;
-      }
-    }
-  }
+  if (e >= 0 && !prior) freq[warp * count + e] = __popc(peers);
+  __syncthreads();
+  if (e < 0) return;
+  int offset = prior;
+  #pragma unroll
+  for (int w = 0; w < 32; ++w)
+    if (w < warp) offset += freq[w * count + e];
+  const int64_t p = blockbase[int64_t(blockIdx.x) * count + e] + offset;
+  token[p] = i / topk;
+  choice[p] = i % topk;
 }
 
 std::vector<torch::Tensor> route(torch::Tensor ids, int64_t base, int64_t count,
@@ -86,7 +101,7 @@ std::vector<torch::Tensor> route(torch::Tensor ids, int64_t base, int64_t count,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   scan_kernel<<<1,512,0,stream>>>(blockcount.data_ptr<int64_t>(),nblocks,(int)count,counts.data_ptr<int64_t>(),offsets.data_ptr<int64_t>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
-  place_kernel<<<nblocks,64,count*sizeof(int64_t),stream>>>(ids.data_ptr<int64_t>(),total,(int)topk,base,(int)count,blockcount.data_ptr<int64_t>(),token.data_ptr<int64_t>(),choice.data_ptr<int64_t>());
+  place_kernel<<<nblocks,TILE,count*32,stream>>>(ids.data_ptr<int64_t>(),total,(int)topk,base,(int)count,blockcount.data_ptr<int64_t>(),token.data_ptr<int64_t>(),choice.data_ptr<int64_t>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return {token,choice,counts,offsets};
 }

@@ -5,7 +5,7 @@ import numpy as np
 from safetensors import safe_open
 from ops.maca import Lane, W4Projection
 
-ROOT = Path('/home/pmssh/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend')
+ROOT = Path(os.environ.get('MODEL_ROOT', '/path/to/checkpoint'))
 KEY = 'layers.0.ffn.experts.0.w1.weight'
 
 def test(device):

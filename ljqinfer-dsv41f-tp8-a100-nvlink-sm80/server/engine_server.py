@@ -6,7 +6,8 @@ import threading
 import time
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException
+import numpy as np
+from fastapi import Body, FastAPI, HTTPException
 from fastapi.responses import StreamingResponse
 
 from strategy import strategy
@@ -30,6 +31,17 @@ def health():
     if not _state["ready"]:
         raise HTTPException(503, "V4.1 generation backend is not integrated")
     return {"status": "ok"}
+
+
+@app.post("/generate/ids")
+def generate_ids(request_id: str, max_new_tokens: int, temperature: float = 1.0,
+                 data: bytes = Body(..., media_type="application/octet-stream")):
+    # Own a writable native int32 buffer for rank 0; no Python int list.
+    if not data or len(data) % 4:
+        raise HTTPException(400, "expected packed int32 token IDs")
+    ids = np.frombuffer(data, dtype='<i4').astype(np.int32, copy=True)
+    return generate(dict(request_id=request_id, max_new_tokens=max_new_tokens,
+                         temperature=temperature, input_ids=ids))
 
 
 @app.post("/generate")

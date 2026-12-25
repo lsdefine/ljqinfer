@@ -95,7 +95,7 @@ class RawRows:
     def __init__(self, table, expected_rows):
         weight, scale = table.weight, table.scale
         if (weight.device.type != 'cpu' or scale.device.type != 'cpu'
-                or str(weight.dtype) != 'torch.int8'
+                or str(weight.dtype) not in ('torch.int8','torch.float8_e4m3fn')
                 or str(scale.dtype) not in ('torch.float32','torch.uint8')
                 or tuple(weight.shape) != (expected_rows, 256)
                 or tuple(scale.shape) != (expected_rows, 8)
@@ -120,17 +120,20 @@ class RawRows:
         if any(destination < src+size and src < destination+len(ids)*288
                for src,size in ((self.weight,self.count*256), (self.scale,self.count*8*self.scale_bytes))):
             raise ValueError('gather destination aliases canonical host storage')
-        scales = destination + len(ids) * 256
-        for j, row in enumerate(ids):
-            C.memmove(destination + j * 256, self.weight + row * 256, 256)
-            if self.scale_bytes == 4:
-                C.memmove(scales + j * 32, self.scale + row * 32, 32)
-            else:
-                import math
-                raw = C.string_at(self.scale + row * 8, 8)
-                values = (C.c_float * 8)(*(math.ldexp(1., b-127) if b != 255 else math.nan for b in raw))
-                C.memmove(scales + j * 32, values, 32)
-        return len(ids)
+        n = len(ids)
+        fn = getattr(self, '_gather', None)
+        if fn is None:
+            from ops.native_lib import library
+            fn = library('libc588_host.so').gather
+            fn.argtypes = [C.POINTER(C.c_uint64), C.c_int, C.c_void_p, C.c_void_p,
+                           C.c_size_t, C.c_int, C.c_void_p, C.c_size_t]
+            fn.restype = C.c_int
+            self._gather = fn
+        arr = (C.c_uint64 * n)(*ids)
+        rc = fn(arr, n, self.weight, self.scale, self.count, self.scale_bytes, destination, capacity)
+        if rc != n:
+            raise RuntimeError(f'c588_host.gather failed: {rc}')
+        return n
 
 
 def engram_resource_specs(*, batch, world=8):
@@ -264,7 +267,11 @@ class NativeEngram:
         self._malloc = _function(acl, 'mcMallocHost', [C.POINTER(P), C.c_size_t, C.c_uint])
         self._free = _function(acl, 'mcFreeHost', [P])
         self._copy = _function(acl, 'mcMemcpyAsync', [P,P,C.c_size_t,I,P], device=True)
-        self._unpack = _function(norm_library, 'dec_engram_rows_tp16' if self.half_args else 'dec_engram_rows_i8', [P]*4+[C.c_uint32]*(1+len(self.half_args)), device=True)
+        unpack = 'dec_engram_rows_tp16' if self.half_args else 'dec_engram_rows_i8'
+        if str(table.weight.dtype) == 'torch.float8_e4m3fn':
+            if not self.half_args: raise ValueError('E4M3 Engram requires TP16')
+            unpack = 'dec_engram_fp8_tp16'
+        self._unpack = _function(norm_library, unpack, [P]*4+[C.c_uint32]*(1+len(self.half_args)), device=True)
         self._widen = _function(norm_library, 'dec_engram_widen', [P]*3+[C.c_uint32]*2, device=True)
         self._gate = _function(norm_library, 'dec_engram_gate', [P]*6+[C.c_uint32,C.c_float], device=True)
         self._reduce = _function(parallel.lib, 'mcclAllReduce', [P,P,U,I,I,P,P], device=True)

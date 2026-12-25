@@ -20,7 +20,7 @@ body = {
     ]}],
 }
 with requests.post("http://127.0.0.1:8000/v1/chat/completions",
-                   headers={"Authorization": "Bearer " + os.environ["API_KEY"]},
+                   headers={"Authorization": "Bearer " + os.environ["OPENAI_API_KEY"]},
                    json=body, stream=True, timeout=(5, 180)) as response:
     response.raise_for_status()
     for line in response.iter_lines(decode_unicode=True):
@@ -40,16 +40,18 @@ not silently dropped. Vision grids are resized/planned by the model policy.
 Symmetric TP8 native vision (head-parallel attention and sharded MLP), with patch
 broadcast and replicated aligned outputs. Absolute image embedding spans, visual
 MoE routing bias, Engram current/history masks and CED tail-window masks preserve
-image positions. Image-containing requests bypass cold KV caching; text-only
-requests do not execute image collectives. Existing text cache algorithms were
-not rewritten. Preparation failures vote across ranks; a 600-second image OPEN
+image positions. The cold radix index tags the first placeholder of each
+image with a digest of normalized patches and grid geometry. Original token IDs
+still drive model computation, history and sampling. All ranks use the restored
+prefix length to skip images before the replay window and its Engram history.
+Text-only requests do not execute image collectives. Preparation failures vote across ranks; a 600-second image OPEN
 watchdog exits a stuck rank for torchrun to tear down the group.
 
 ## Verified scope
 - CPU regression: 215 passed / 16 pre-existing failures / 78 skipped; no new
   failures versus baseline 5b2379d. Skips are not GPU validation.
 - Four independent leaf numeric tests (official MoE gate and Engram hash);
-  state/slot cleanup, span/tail masking and image cache-bypass contracts.
+  state/slot cleanup, span/tail masking and unkeyed feature cache-bypass contracts.
 - TP8 vision vs official reference, multi-image/history, real cross-chunk image
   span, invalid-image and preparation-allocation rejection with recovery.
 - Live cancellation after headers and after first token; following text and

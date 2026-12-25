@@ -15,6 +15,8 @@ class PrefillScratch:
     selections: dict = field(default_factory=dict)
     read_global_only: bool = False
     replay_start: int | None = None
+    ced: object = None
+    append_start: int | None = None  # resume: globals before this token are immutable
 
 
 def attend(*, past, slot, start, layer, q, kv, sink, scale, scratch,
@@ -26,18 +28,26 @@ def attend(*, past, slot, start, layer, q, kv, sink, scale, scratch,
     All projection/normalization/quantization is done by the prefill layer.
     Compressed output uses row origin floor(start/ratio), including odd carry.
     """
+    if scratch.ced is not None:
+        return scratch.ced.attend(layer, q, kv, index_q, index_weight, sink, scale,
+                                  sparse_workspace, reduce_scores)
     view = past.views[layer]
     t = len(q)
     replay = scratch.read_global_only
     positioned = (0 <= start < start+t <= past.pos[slot]) if replay else start == past.pos[slot]
+    resume = scratch.append_start is not None
+    append = scratch.append_start if resume else start
+    if resume:
+        positioned = (not replay and slot in past.replay_pending and append == past.pos[slot]
+                      and start == max(0, append-past.window) and start+t > append)
     if t == 0 or len(kv) != t or not positioned:
         raise ValueError('prefill chunk position/length mismatch')
-    if slot in past.free_slots or (slot in past.replay_pending and not replay):
+    if slot in past.free_slots or (slot in past.replay_pending and not replay and not resume):
         raise ValueError('prefill requires a live, hot slot')
     if view.mode == 'dspark':
         raise ValueError('DSpark has a separate execution path')
     window = past.windows[layer]
-    local_start = max(0, start-window.window+1)
+    local_start = start if resume else max(0, start-window.window+1)
     if replay:
         if scratch.replay_start != start or t > window.window:
             raise ValueError('replay requires one bounded, SWA-truncated segment')
@@ -58,19 +68,22 @@ def attend(*, past, slot, start, layer, q, kv, sink, scale, scratch,
     if view.ratio:
         source = past.sources[view.kv_source_layer]
         if view.mode == 'full' and not replay:
-            count = (start+t)//view.ratio-start//view.ratio
+            count = (start+t)//view.ratio-append//view.ratio
             if count:
                 if compressed is None or index_keys is None or len(compressed) != count or len(index_keys) != count:
                     raise ValueError('source must provide exactly the newly complete rows')
-                source.write_ckv(slot, start//view.ratio, compressed)
-                source.write_index_k(slot, start//view.ratio, index_keys)
+                source.write_ckv(slot, append//view.ratio, compressed)
+                source.write_index_k(slot, append//view.ratio, index_keys)
             elif len(compressed or ()) or len(index_keys or ()):
                 # A chunk that completes no group (ratio 2 starting on an even
                 # position) is folded into the carry: the source must stay silent.
                 raise ValueError('source must provide exactly the newly complete rows')
         elif compressed is not None or index_keys is not None:
             raise ValueError('non-source layer must not write global rows')
-        global_kv = source.ckv(slot, start+t)
+        if sparse_workspace is not None:
+            global_kv = source.ckv_pool.data
+        else:
+            global_kv = source.ckv(slot, start+t)
         if view.mode in ('full', 'reindex'):
             if index_q is None or index_weight is None:
                 raise ValueError('missing index query projection')
@@ -84,7 +97,8 @@ def attend(*, past, slot, start, layer, q, kv, sink, scale, scratch,
         if not view.ratio or window.window != sparse_workspace.w:
             raise ValueError('sparse workspace requires compressed attention')
         result = sparse_workspace(q, history, kv, global_kv, selected, pos,
-            start=start, local_start=local_start, sink=sink, scale=scale, ratio=view.ratio)
+            start=start, local_start=local_start, sink=sink, scale=scale, ratio=view.ratio,
+            table=source.pt.table[slot])
     else:
         result = ops.sparse(q, local, local_start, global_kv, selected, pos, sink,
                             window=window.window, ratio=view.ratio, scale=scale)

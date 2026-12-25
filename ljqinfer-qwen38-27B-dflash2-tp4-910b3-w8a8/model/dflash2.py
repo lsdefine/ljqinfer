@@ -8,6 +8,7 @@ speculative query KV is throw-away.
 """
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
@@ -22,7 +23,7 @@ from safetensors import safe_open
 from ops.kernels import K
 
 
-DFLASH_DIR = Path("/data/models/Qwen3.8-27B-DFlash2")
+DFLASH_DIR = Path(os.environ.get('QWEN_DRAFT', '/path/to/qwen_draft'))
 TARGET_LAYERS = (5, 19, 33, 47, 61)
 BLOCK_SIZE = 8
 NUM_DRAFT = BLOCK_SIZE - 1

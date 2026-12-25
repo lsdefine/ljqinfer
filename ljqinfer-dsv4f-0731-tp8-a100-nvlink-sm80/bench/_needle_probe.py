@@ -7,7 +7,7 @@ import os as _os, sys as _sys; _sys.path.insert(0, _os.path.dirname(_os.path.dir
 import os, json, time, random, urllib.request
 
 URL = 'http://localhost:8000/v1/chat/completions'
-HDR = {'Content-Type': 'application/json', 'Authorization': 'Bearer devkey'}
+HDR = {'Content-Type': 'application/json', 'Authorization': "Bearer " + os.environ["OPENAI_API_KEY"]}
 MODEL = 'ljqinfer-dsv4f-0731'
 
 FACTS = [('The secret code for the blue vault is 7391-KESTREL.', 'What is the secret code for the blue vault?', '7391-KESTREL'),

@@ -6,6 +6,7 @@ several callers arrive at once.  Every number here is wall clock from the
 client side -- the server's own decode clock is read too, so the two can be
 compared and a gap between them attributed to queueing.
 """
+import os
 import json
 import sys
 import threading
@@ -14,7 +15,7 @@ import urllib.error
 import urllib.request
 
 PORT = 8000
-KEY = 'devkey'
+KEY = os.environ["OPENAI_API_KEY"]
 
 
 def call(prompt, max_tokens=48, stream=False, model='local', timeout=600,

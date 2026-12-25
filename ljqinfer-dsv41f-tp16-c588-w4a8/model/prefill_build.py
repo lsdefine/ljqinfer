@@ -104,7 +104,8 @@ def build_prefill(config, weights, hasher, host_tables, *, device, length,
         from ops.prefill.maca_routed import RoutedWorkspace
         if hasattr(parallel, "ep_rank"):
             from ops.prefill.ep16_routed import RoutedWorkspace
-            routed = RoutedWorkspace(device,4096 if length == 16384 else length,max(weights[f'layers.{i}.ffn.w13.weight'].shape[0] for i in range(config['n_layers'])),config["swiglu_limit"],compact=parallel.world==16)
+            routed = RoutedWorkspace(device,4096 if length == 16384 else length,max(weights[f'layers.{i}.ffn.w13.weight'].shape[0] for i in range(config['n_layers'])),config["swiglu_limit"],compact=parallel.world==16,
+                                     fp4=config.get('routed_format') == 'fp4')
         else:
             routed = RoutedWorkspace(device, length, config['n_routed_experts'], config['swiglu_limit'])
         blocks = tuple(PrefillBlock(i, config, weights, parallel, hasher, host_tables, library, routed_workspace=routed)

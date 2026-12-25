@@ -21,13 +21,15 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tupl
 from server.encoding_dsv41 import (dsml_token, encode_messages, eos_token,
                                   tool_calls_block_name,
                                   parse_tool_calls as official_parse_tool_calls)
+from fastokens import Tokenizer as InputTokenizer
 from tokenizers import Tokenizer
+from strategy.limits import MAX_TOTAL_TOKENS
 
 __all__ = ["ServiceLayer", "ServiceError", "GenerationResult", "SurfaceParser"]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TOKENIZER = "/mnt/data/kw/models/DeepSeek-V4.1-Flash/tokenizer.json"
-MODEL_NAME = "ljqinfer-dsv41f"
+DEFAULT_TOKENIZER = os.path.join(os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint'), 'tokenizer.json')
+MODEL_NAME = "deepseek-flash-hh"
 
 # V4.1 official generate.py terminates on eos_token_id only.
 # Agentic workloads (long reasoning + tool loops) routinely need more than a
@@ -191,7 +193,7 @@ class ServiceLayer:
                  tokenizer_path: str = DEFAULT_TOKENIZER,
                  model_name: str = MODEL_NAME,
                  max_output_tokens: int = 16384,
-                 max_total_tokens: int = 1024 * 1024) -> None:
+                 max_total_tokens: int = MAX_TOTAL_TOKENS) -> None:
         if strategy is None or not hasattr(strategy, "query"):
             raise ServiceError("strategy must expose .query(input_ids, ...)")
         self._strategy = strategy
@@ -201,6 +203,7 @@ class ServiceLayer:
         if self.max_total_tokens <= 0:
             raise ServiceError("max_total_tokens must be positive")
         self.tokenizer = Tokenizer.from_file(tokenizer_path)
+        self.encoder = InputTokenizer.from_file(tokenizer_path)
         eos_id = self.tokenizer.token_to_id(eos_token)
         if eos_id is None:
             raise ServiceError('tokenizer lacks V4.1 EOS token')
@@ -489,7 +492,7 @@ class ServiceLayer:
         return rendered
 
     def encode(self, prompt: str) -> List[int]:
-        return self.tokenizer.encode(prompt, add_special_tokens=False).ids
+        return self.encoder.encode(prompt, add_special_tokens=False).ids
 
     def build(self, request: Dict[str, Any]) -> Tuple[List[int], Dict[str, Any]]:
         plan = self.intake(request)
@@ -641,7 +644,10 @@ class ServiceLayer:
 
     def generate(self, request: Dict[str, Any]) -> GenerationResult:
         """Non-streaming ``/v1/messages`` generation."""
-        input_ids, plan = self.build(request)
+        return self.generate_prepared(self.build(request))
+
+    def generate_prepared(self, prepared: Tuple[List[int], Dict[str, Any]]) -> GenerationResult:
+        input_ids, plan = prepared
         submitted_at = time.perf_counter()
         queue = self._strategy.query(input_ids, plan["max_tokens"],
                                      plan["temperature"],
@@ -700,7 +706,12 @@ class ServiceLayer:
         only the cancellation handle to the HTTP transport, allowing a queued
         request to be abandoned while this generator is blocked on its queue.
         """
-        input_ids, plan = self.build(request)
+        yield from self.stream_prepared(self.build(request), on_submit=on_submit)
+
+    def stream_prepared(self, prepared: Tuple[List[int], Dict[str, Any]], *,
+                        on_submit: Optional[Callable[[Any], None]] = None,
+                        ) -> Iterator[Dict[str, Any]]:
+        input_ids, plan = prepared
         message_id = f"msg_{uuid.uuid4().hex[:24]}"
 
         submitted_at = time.perf_counter()

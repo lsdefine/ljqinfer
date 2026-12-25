@@ -27,16 +27,16 @@ def _const(t, dtype):
 @triton.jit
 def _route_gemv(X, W, Z, inv_temp, T, K: tl.constexpr, N: tl.constexpr, TP: tl.constexpr,
                 BN: tl.constexpr, BK: tl.constexpr, KS: tl.constexpr, SCORE: tl.constexpr):
-    # grid (N/BN, K/KS): each program streams a [BN, KS] weight tile exactly once
-    # and applies it to every token; partial sums land in Z[split, T, N] and are
+    # grid (N/BN, K/KS, ceil(T/TP)): each program streams a [BN, KS] weight tile exactly once
+    # and applies it to a tile of tokens; partial sums land in Z[split, T, N] and are
     # reduced in fixed order by _route_topk (deterministic, no atomics).
     n = tl.program_id(0) * BN + tl.arange(0, BN)
     ks = tl.program_id(1)
-    # Pad the token axis to TP = max(16, next_pow2(rows)): 16 is the smallest
+    # Tile rows by at most 32; pad the last tile: 16 is the smallest
     # M the MMA shape wants, and one TP=32 launch beats two TP=16 launches at
     # B=4 (T=24).  The outer-product form spilled [TP, BN, BK] floats through
     # registers and ran the gate GEMV at ~0.19 TB/s.
-    t = tl.arange(0, TP)
+    t = tl.program_id(2) * TP + tl.arange(0, TP)
     mn = n < N
     mt = t < T
     acc = tl.zeros((TP, BN), dtype=tl.float32)
@@ -94,28 +94,17 @@ def route(x, weight, bias, *, topk, temperature, scale, normalize=True, score='s
     assert topk <= 8
     x = x.contiguous()
     rows, k = x.shape
-    if rows > _TP_MAX:
-        # Each token's routing is independent, so blocking the token dimension
-        # is bit-exact; it keeps TP a small constant instead of next_pow2(rows),
-        # which is what makes the unrolled [TP, BN, BK] body compile in seconds.
-        prob = torch.empty((rows, topk), device=x.device, dtype=torch.float32)
-        ids = torch.empty((rows, topk), device=x.device, dtype=torch.int64)
-        for i in range(0, rows, _TP_MAX):
-            p, d = route(x[i:i + _TP_MAX], weight, bias, topk=topk,
-                         temperature=temperature, scale=scale,
-                         normalize=normalize, score=score)
-            prob[i:i + p.shape[0]] = p
-            ids[i:i + d.shape[0]] = d
-        return prob, ids
     n = weight.shape[0]
     dev = x.device
     ksplit, bn, bk, nw = _CFG
     assert k % (ksplit * bk) == 0, k
-    tp = max(16, triton.next_power_of_2(rows))
+    # One launch for all token tiles; write directly into the final split-K
+    # layout rather than allocating and copying per-tile outputs.
+    tp = min(_TP_MAX, max(16, triton.next_power_of_2(rows)))
     z = torch.empty((ksplit, rows, n), device=dev, dtype=torch.float32)
     prob = torch.empty((rows, topk), device=dev, dtype=torch.float32)
     ids = torch.empty((rows, topk), device=dev, dtype=torch.int64)
-    _route_gemv[(triton.cdiv(n, bn), ksplit)](x, _const(weight, x.dtype), z, 1. / temperature,
+    _route_gemv[(triton.cdiv(n, bn), ksplit, triton.cdiv(rows, tp))](x, _const(weight, x.dtype), z, 1. / temperature,
                                               rows, k, n, tp, bn, bk, k // ksplit,
                                               _SCORES[score], num_warps=nw)
     _route_topk[(rows,)](z, _const(bias, torch.float32), prob, ids, float(scale),

@@ -1,7 +1,8 @@
 """Same sentence, different slot, alone or in a batch: the answer must not move."""
+import os
 import json, threading, time, urllib.request
 
-PORT, KEY = 8000, "devkey"
+PORT, KEY = 8000, os.environ["OPENAI_API_KEY"]
 Q = "Name three colors and explain why each one is calming. Be concise."
 FILLER = ["Explain gravity in two sentences.",
           "What is the capital of Japan?",

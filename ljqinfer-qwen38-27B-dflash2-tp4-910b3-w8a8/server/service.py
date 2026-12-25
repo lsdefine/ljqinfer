@@ -4,6 +4,7 @@ No torch, model or cache implementation is imported here.
 """
 from __future__ import annotations
 
+import os
 import json
 import re
 import time
@@ -17,7 +18,7 @@ from tokenizers import Tokenizer
 
 from strategy.remote_strategy import RemoteStrategy
 
-MODEL_DIR = Path("/data/models/Qwen3.8-27B-W8A8")
+MODEL_DIR = Path(os.environ.get('QWEN_WEIGHTS', '/path/to/qwen_weights'))
 STOP_IDS = {248044, 248046}
 _TOOL_CALL_RE = re.compile(
     r"<tool_call>\s*<function=([^>\n]+)>\s*(.*?)</function>\s*</tool_call>",

@@ -173,9 +173,13 @@ class SpecDecoder:
             body()
         torch.cuda.synchronize()
         scratch.pos_t = None
+        # All widths replay serially. Only temporaries may alias: retain
+        # each graph's scratch, outputs and closures in _g.
+        if not self._g:
+            self._pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
         with torch.inference_mode(), \
-                torch.cuda.graph(graph, capture_error_mode='thread_local'):
+                torch.cuda.graph(graph, pool=self._pool, capture_error_mode='thread_local'):
             out, greedy, keep = body()
         torch.cuda.synchronize()
         g = dict(
@@ -197,7 +201,7 @@ class SpecDecoder:
         dh = torch.cat([states[r].hidden.reshape(1, -1) for r in range(b)]).clone()
         dtok = torch.stack([states[r].token.reshape(()) for r in range(b)]).clone()
         sstart = past.pos_dev.index_select(0, slots_t).clone()
-        accd = torch.empty(b, dtype=torch.long, device=dev)
+        accd = torch.zeros(b, dtype=torch.long, device=dev)
         rowsd = torch.arange(b, device=dev) * w
         # The draft samples one token per request per block position, so its
         # row axis is the batch, not the verify window.
@@ -205,13 +209,20 @@ class SpecDecoder:
         tempdh = torch.empty(b, dtype=torch.float32).pin_memory()
         # Row offsets of the seed block, one per verify row below the last.
         soff = torch.arange(w - 1, device=dev)
-        # The accepted rows and their host mirrors: a round refills this
+        # The accepted row offsets: a round refills this
         # index space rather than minting one.
         rowsel = torch.empty(b, dtype=torch.long, device=dev)
-        acch = torch.empty(b, dtype=torch.long, pin_memory=True)
-        # Mirrors the cursor's own dtype: a mismatch here would make the
-        # copy allocate a cast buffer every round.
-        ssth = torch.empty(b, dtype=past.pos_dev.dtype, pin_memory=True)
+        # Commit reads the live cursor, not the capture-time Python slots.
+        # Warm up the kernel with zero accepts: never publish during capture setup.
+        from ops.decode.graph_commit import publish
+
+        def commit(counts):
+            for layer, (values, scores, _, _) in scratch.pending.items():
+                ck, ik = scratch.staged[layer]
+                publish(past.sources[layer], slots_t, past.pos_dev, counts, w,
+                        values, scores, ck, ik)
+
+        commit(torch.zeros_like(keep))
 
         def dbody(dh=dh, dtok=dtok):
             # The cursor read must happen inside the body: an index_select done
@@ -248,14 +259,22 @@ class SpecDecoder:
         # replays with, which walks off the end as soon as the batch grows.
         dgraph = torch.cuda.CUDAGraph()
         with torch.inference_mode(), \
-                torch.cuda.graph(dgraph, capture_error_mode='thread_local'):
+                torch.cuda.graph(dgraph, pool=self._pool, capture_error_mode='thread_local'):
+            commit(keep)
+            torch.index_select(past.pos_dev, 0, slots_t, out=sstart)
+            past.pos_dev.index_add_(0, slots_t, keep.to(past.pos_dev.dtype))
+            sstart.add_(1)
+            torch.sub(keep, 1, out=accd)
+            torch.gather(greedy, 1, accd[:, None], out=dtok[:, None])
+            torch.add(rowsd, accd, out=rowsel)
+            torch.index_select(out.main_hidden, 0, rowsel, out=dh)
             sbody()
             ids, _, score = dbody()
         torch.cuda.synchronize()
         g['d'] = dict(dh=dh, dtok=dtok, ids=ids, score=score, sstart=sstart,
                             tempd=tempd, tempdh=tempdh,
                             graph=dgraph, accd=accd, rowsd=rowsd,
-                            rowsel=rowsel, acch=acch, ssth=ssth,
+                            rowsel=rowsel,
                             # Anchors: the closures own the scratch the graph
                             # captured, so dropping them frees that memory and
                             # the replay then reads recycled rows.
@@ -281,11 +300,6 @@ class SpecDecoder:
             sb = {k: torch.empty((n,) + tuple(d[k].shape[1:]),
                                  dtype=d[k].dtype, device=d[k].device)
                   for k in ('dtok', 'dh', 'ids', 'score')}
-            sb['idx'] = torch.empty(n, dtype=torch.long,
-                                    device=d['dtok'].device)
-            # Pinned mirror of the same map: the slots of a round are written
-            # here and copied down, so naming the batch costs no allocation.
-            sb['idxh'] = torch.empty(n, dtype=torch.long).pin_memory()
             self._sb = sb
         return sb
 
@@ -341,7 +355,7 @@ class SpecDecoder:
             past.ensure(s_, starts[i] + w)
         # Refill the row map the whole graph reads slots through: the capture
         # bakes in its address only, so this is what points it at this batch.
-        slot_rows(slots, g['qin'].device)
+        ix = slot_rows(slots, g['qin'].device)
         self._fill_qrows(states, g['qin'])
         g['qinh'].copy_(g['qin'])
         self._fill_temps(states, g)
@@ -361,32 +375,17 @@ class SpecDecoder:
         g['graph'].replay()
         g['hkeep'].copy_(g['keep'], non_blocking=True)
         g['hgre'].copy_(g['greedy'], non_blocking=True)
-        torch.cuda.current_stream().synchronize()
         t0 = mark('verify', t0)
-        acc = [int(x) for x in g['hkeep'].tolist()]
-        g['scratch'].rebase(tuple(starts))
-        self.model.commit(tuple(acc), past=past, slot=slots,
-                          scratch=g['scratch'])
-        t0 = mark('commit', t0)
         d = g['d']
-        for r in range(b):
-            past.pos_dev[slots[r]] = starts[r] + acc[r]
-        # The accepted token and its hidden row feed the draft graph through the
-        # two buffers it was captured on, one row per request.
-        ah = d['acch'][:b]
-        for r in range(b):
-            ah[r] = acc[r] - 1
-        d['accd'].copy_(ah, non_blocking=True)
-        torch.gather(g['greedy'], 1, d['accd'][:, None], out=d['dtok'][:, None])
-        torch.add(d['rowsd'], d['accd'], out=d['rowsel'])
-        torch.index_select(g['hidden'], 0, d['rowsel'], out=d['dh'])
-        # Same gap as the single path: the intermediate accepted rows must
-        # reach the drafter ring before the draft graph reads its window.
-        sh = d['ssth'][:b]
-        for r in range(b):
-            sh[r] = starts[r] + 1
-        d['sstart'].copy_(sh, non_blocking=True)
+        # Same stream, no CPU decision or round trip between graph replays.
         d['graph'].replay()
+        sb = self._slot_state(past, d)
+        for k in ('dtok', 'dh', 'ids', 'score'):
+            sb[k].index_copy_(0, ix, d[k])
+        torch.cuda.current_stream().synchronize()
+        acc = g['hkeep'].tolist()
+        for slot, start, n in zip(slots, starts, acc):
+            past.pos[slot] = start + n  # device cursor already advanced in graph
         # Two different rows of the same round, exactly as the single path:
         # the n-gram tail advances over the accepted *window* (row 0 of which
         # is the token the last round already emitted), while what the caller
@@ -397,15 +396,6 @@ class SpecDecoder:
         # a device sync.
         ng, qh, gre = self.ngram, g['qinh'], g['hgre']
         out, toks = [], []
-        # Take the round out of the graph's space and into each slot's row
-        # before another replay can write over it.
-        sb = self._slot_state(past, d)
-        ix, ixh = sb['idx'][:b], sb['idxh'][:b]
-        for r in range(b):
-            ixh[r] = slots[r]
-        ix.copy_(ixh)
-        for k in ('dtok', 'dh', 'ids', 'score'):
-            sb[k].index_copy_(0, ix, d[k])
         for r in range(b):
             h = states[r].hist + tuple(int(t) for t in qh[r][:acc[r]].tolist())
             toks.append(tuple(int(t) for t in gre[r][:acc[r]].tolist()))
@@ -414,7 +404,7 @@ class SpecDecoder:
                                  hidden=sb['dh'][s_:s_ + 1],
                                  draft=sb['ids'][s_], score=sb['score'][s_],
                                  hist=h[len(h) - min(len(h), ng):]))
-        t0 = mark('draft', t0)
+        t0 = mark('commit_draft', t0)
         # Each row's committed ids, in order: the caller needs the tokens, and
         # the count it used to get is just their length.
         return out, toks

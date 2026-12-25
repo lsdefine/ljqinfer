@@ -1,4 +1,5 @@
 """Concurrent step time from the server's own decode clock: probe_conc.py [B ...]"""
+import os
 import json, sys, threading, time, urllib.request
 
 def one(words, ntok, port, out, idx):
@@ -7,7 +8,7 @@ def one(words, ntok, port, out, idx):
                                      ' Now count from 1 to 400, one number per line.'}]}).encode()
     req = urllib.request.Request(f'http://127.0.0.1:{port}/v1/chat/completions', body,
                                  {'Content-Type': 'application/json',
-                                  'Authorization': 'Bearer devkey'})
+                                  'Authorization': "Bearer " + os.environ["OPENAI_API_KEY"]})
     t0 = time.perf_counter()
     r = json.load(urllib.request.urlopen(req, timeout=600))
     wall = time.perf_counter() - t0

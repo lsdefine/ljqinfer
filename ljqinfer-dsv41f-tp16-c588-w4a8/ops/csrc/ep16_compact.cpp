@@ -3,32 +3,8 @@ using I4=int __attribute__((ext_vector_type(4)));
 using U2=unsigned int __attribute__((ext_vector_type(2)));
 using W4=unsigned short __attribute__((ext_vector_type(4)));
 
+#include "ep16_bucket.h"
 namespace {
-__global__ void count(const long long* id,int* cnt,int rows,int e){
-  int i=blockIdx.x*256+threadIdx.x;
-  if(i<rows && (unsigned long long)id[i]<(unsigned)e)atomicAdd(cnt+id[i],1);
-}
-__global__ void prefix(const int* cnt,int* base,int e){
-  __shared__ int s[512];
-  int t=threadIdx.x;
-  s[t]=t<e?cnt[t]:0;
-  __syncthreads();
-  for(int d=1;d<512;d<<=1){
-    int v=t>=d?s[t-d]:0;
-    __syncthreads();
-    if(t>=d)s[t]+=v;
-    __syncthreads();
-  }
-  if(t<e)base[t]=t?s[t-1]:0;
-}
-__global__ void scatter(const long long* id,const int* base,int* cur,int* order,int rows,int e){
-  int i=blockIdx.x*256+threadIdx.x;
-  if(i<rows){
-    unsigned long long x=(unsigned long long)id[i];
-    if(x<(unsigned)e)order[base[x]+atomicAdd(cur+x,1)]=i;
-  }
-}
-
 __device__ __forceinline__ float fb(unsigned short b){return __uint_as_float((unsigned)b<<16);}
 
 // Vectorized quantize for k=5120: single-pass U2 (4x BF16) read + coalesced uint32 (4x int8) store
@@ -346,7 +322,6 @@ dot_fast(
   }
 }
 
-__global__ void clear_counts(int* hist,int n){int i=blockIdx.x*256+threadIdx.x;if(i<n)hist[i]=0;}
 } // namespace
 
 // HP bank [E,Kpad/64,N,32 bytes]. Exact-rank scratch supplied by the lane.

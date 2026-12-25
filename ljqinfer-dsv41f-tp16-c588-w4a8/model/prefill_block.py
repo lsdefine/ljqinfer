@@ -1,4 +1,5 @@
 """Residual block and TP Engram, driven exclusively by the incoming rows."""
+from ops.prefill.token_rows import gather, local_rows
 import torch
 from functools import partial
 from ops.prefill import residual as r
@@ -49,42 +50,22 @@ class PrefillBlock:
 
     def gather_rows(self, x, live=None):
         p = self.attention.parallel
-        out = x.new_empty((len(x) * p.world, *x.shape[1:]))
-        out = p.logits(x.contiguous(), out=out)
-        return out if live is None or live == len(out) else out[:live].contiguous()
+        return gather(x, p, live)
 
     def sharded(self, h, pre, state):
         m = state.end - state.start
         p = self.attention.parallel
-        rows = (m + p.world - 1) // p.world
-        lo = min(p.rank * rows, m)
-        hi = min(lo + rows, m)
-        sl = slice(lo, hi)
-        valid = hi - lo
         if len(h) == m:
-            if valid == rows:
-                h, pre = h[sl], pre[sl]
-            else:
-                hs = h.new_zeros((rows, *h.shape[1:]))
-                ps = pre.new_zeros((rows, *pre.shape[1:]))
-                if valid:
-                    hs[:valid].copy_(h[sl])
-                    ps[:valid].copy_(pre[sl])
-                h, pre = hs, ps
+            h, pre = local_rows(h, p), local_rows(pre, p)
         for name in ('attn', 'ffn'):
             x = self.norm(h, pre, name)
             # SWA/reuse only need the gathered Q-A/KV pair, not the full hidden state.
-            if not (name == 'attn' and m >= 4096 and m % p.world == 0 and p.world == 16
+            if not (name == 'attn' and m >= 4096 and p.world == 16
                     and state.past.views[self.attention.layer].mode in ('swa', 'reuse')):
                 x = self.gather_rows(x, live=m)
             pre, post, comb = self.mix(h, name)
-            out = self.attention(x, state, output_rows=sl) if name == 'attn' else self.ffn(x, output_rows=sl)
-            if valid == rows:
-                h = hc_finish(out, h, post, comb)
-            else:
-                if valid:
-                    h[:valid].copy_(hc_finish(out, h[:valid], post[:valid], comb[:valid]))
-                h[valid:].zero_()
+            out = self.attention(x, state, sharded=True) if name == 'attn' else self.ffn(x, sharded=True)
+            h = hc_finish(out, h, post, comb)
         return h, pre
 
     def __call__(self, h, pre, state):

@@ -178,6 +178,16 @@ class NativeDecode:
         required = sum(n*k*2 for _, (n,k) in specs)
         if required != 710*1024*1024:
             raise ValueError('unexpected fixed W8 whitelist geometry')
+        quant=[]
+        for name,shape in specs:
+            w=self.weights[name+'.weight']
+            if w.dtype != torch.bfloat16:
+                quant.append((name,shape));continue
+            if tuple(w.shape)!=shape or w.device!=self.weights.device or not w.is_contiguous() or w.data_ptr()%32:
+                raise ValueError('noncanonical BF16: '+name)
+            self.w8_prepared[name]=w
+        specs=quant
+        required=sum(n*k*2 for _,(n,k) in specs)
         if self.used_bytes + required > self.limit:
             raise MemoryError('fixed W8 cache exceeds decode startup budget')
         # Validate ALL canonical inputs before allocating the first cache entry.
@@ -889,7 +899,7 @@ class TargetLayer:
             w = weight(name+'.weight')
             if w8_prepared is not None and name in w8_prepared:
                 dense = w8_prepared[name]
-                if (w.dtype != torch.int8 or dense.shape != w.shape
+                if ((w.dtype != torch.int8 and w is not dense) or dense.shape != w.shape
                         or dense.dtype != bf or dense.device != device
                         or not dense.is_contiguous() or dense.data_ptr() % 32):
                     raise ValueError('invalid prepared W8 binding: '+name)

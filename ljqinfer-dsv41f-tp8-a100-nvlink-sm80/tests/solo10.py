@@ -1,7 +1,8 @@
 """Ten solo runs of one greedy sentence: which knob moves when the answer moves?"""
+import os
 import json, urllib.request
 
-PORT, KEY = 8000, "devkey"
+PORT, KEY = 8000, os.environ["OPENAI_API_KEY"]
 Q = "Name three colors and explain why each one is calming. Be concise."
 FIELDS = ("cache_hit_tokens", "chunks", "prefill_tokens", "accepted_tokens",
           "decode_steps", "output_tokens", "mtp_accepted_per_step")

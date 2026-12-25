@@ -21,6 +21,7 @@ Run with both engines stopped, eight free devices on each host:
       scripts/test_pd_transfer.py
   # host 1, the receiver (ranks 8-15): the same line with --node_rank=1
 """
+import os
 import sys
 import time
 from pathlib import Path
@@ -32,7 +33,7 @@ from strategy import decode_worker as worker
 PROMPT_LEN, WARM_STEPS, RID = 300, 8, 1
 SENDER_HOST, RECEIVER_HOST = 0, 1
 
-MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+MODEL_ROOT = os.environ.get('MODEL_ROOT', '/path/to/checkpoint')
 
 TEXT = (
     'The following is a short technical note about memory systems. '

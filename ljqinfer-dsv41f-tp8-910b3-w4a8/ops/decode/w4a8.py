@@ -184,3 +184,29 @@ class W4A8GroupedMatmul:
         self.handles.clear()
         self.closed = True
         self.workspace = None
+
+
+class DraftBF16Grouped(W4A8GroupedMatmul):
+    """BF16 DSpark: [E,N,K] canonical shards, cumulative group ends."""
+    def __init__(self,x,w,ends,out):
+        e,n,k=w.shape
+        if e!=128 or tuple(x.shape)!=(out.size(0),k) or out.size(1)!=n or ends.shape!=(e,) or ends.dtype!=torch.int64:
+            raise ValueError('draft grouped dimensions')
+        if any(t.dtype!=torch.bfloat16 or not t.is_contiguous() or t.device!=x.device for t in (x,w,out)):
+            raise ValueError('draft grouped dtype/layout')
+        self.storage=(x,w,out,ends)
+        self.handles,self.executors,self.steps=[],[],[]
+        self.workspace,self.closed,self.workspace_bytes=None,False,0
+        try:
+            self._plan('GroupedMatmulV5',[P]*12+[I]*4+[P]*4,
+                       self._list(self._tensor(x)),self._list(self._tensor(w.transpose(1,2),storage=(e,n,k))),
+                       P(),P(),P(),P(),P(),P(),self._tensor(ends),P(),P(),P(),
+                       3,0,0,0,P(),self._list(self._tensor(out)),P(),P())
+        except BaseException:
+            self.close()
+            raise
+
+    def __call__(self,workspace):
+        if self.closed: raise RuntimeError('closed draft grouped projection')
+        self._launch(0,P(torch.npu.current_stream().npu_stream),workspace)
+        return self.storage[2]

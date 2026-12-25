@@ -1,6 +1,6 @@
 import os as _os, sys as _sys; _sys.path.insert(0, _os.path.dirname(_os.path.dirname(_os.path.abspath(__file__))))  # repo root on sys.path (this file lives in bench/)
 import json, time, requests
-base = 'http://127.0.0.1:8000'; H = {'Authorization': 'Bearer devkey'}
+base = 'http://127.0.0.1:8000'; H = {'Authorization': "Bearer " + os.environ["OPENAI_API_KEY"]}
 tools = [{'type': 'function', 'function': {'name': 'get_weather', 'description': 'Get current weather for a location',
           'parameters': {'type': 'object', 'properties': {'location': {'type': 'string'}}, 'required': ['location']}}}]
 msgs = [{'role': 'user', 'content': 'What is the weather in Tokyo? Use get_weather. Do not answer from memory.'}]

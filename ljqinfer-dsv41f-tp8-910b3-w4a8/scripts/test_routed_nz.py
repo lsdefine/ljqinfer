@@ -1,4 +1,4 @@
-"""Verification of HP <-> standard INT4 FRACTAL_NZ layout and dual-mode Decode/Prefill GMM."""
+"""Verification of HP <-> standard INT4 FRACTAL_NZ layout and NZ Decode/Prefill GMM."""
 import argparse
 import sys
 import time
@@ -77,7 +77,7 @@ def _fast_pack(raw, scale):
     return nz.view(torch.int32).reshape(e, kp, n // 8).contiguous(), scale.contiguous(), bias
 
 
-def test_shape(name, e, k, n, ms, device):
+def test_shape(name, e, k, n, ms, device, compare_hp=False):
     t0 = time.time()
     torch.manual_seed(e + k + n)
     raw = torch.randint(-128, 128, (e, n // 2, k), dtype=torch.int8)
@@ -117,7 +117,10 @@ def test_shape(name, e, k, n, ms, device):
         ends_npu = ends_cpu.to(device)
 
         outs = {}
-        for label, w_npu in (('hp', hp_npu), ('nz', nz_npu)):
+        modes = [('nz', nz_npu)]
+        if compare_hp:
+            modes.append(('hp', hp_npu))
+        for label, w_npu in modes:
             out_dec = torch.empty((m, n), dtype=torch.float16, device=device)
             q_buf = torch.zeros((m, kp), dtype=torch.int8, device=device)
             raw_q = torch.empty((m, k), dtype=torch.int8, device=device)
@@ -140,6 +143,9 @@ def test_shape(name, e, k, n, ms, device):
             assert cos_pre > 0.9995, f'{name}(m={m}) prefill {label} cos={cos_pre}'
             outs[label] = (out_dec.cpu(), out_pre.cpu())
 
+        if not compare_hp:
+            print(f'[PASS] {name} M={m} nz decode={cos_dec:.6f} prefill={cos_pre:.6f}')
+            continue
         cos_d = _cos(outs['hp'][0], outs['nz'][0])
         cos_p = _cos(outs['hp'][1], outs['nz'][1])
         assert cos_d > 0.99999 and cos_p > 0.99999
@@ -153,14 +159,15 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--device', default='npu:0')
     ap.add_argument('--experts', type=int, default=384)
+    ap.add_argument('--compare-hp', action='store_true', help='also run HP on compatible systems')
     args = ap.parse_args()
     device = torch.device(args.device)
     torch.npu.set_device(device)
     print(f'routed_gmm_mode={routed_gmm_mode()} device={torch.npu.get_device_name(device)} experts={args.experts}')
-    test_shape('W13', args.experts, 5120, 576, (48, 384), device)
+    test_shape('W13', args.experts, 5120, 576, (48, 384), device, args.compare_hp)
     torch.npu.empty_cache()
-    test_shape('W2', args.experts, 288, 5120, (48, 384), device)
-    print('ALL ROUTED NZ/HP TESTS PASSED')
+    test_shape('W2', args.experts, 288, 5120, (48, 384), device, args.compare_hp)
+    print('ALL REQUESTED ROUTED TESTS PASSED')
 
 
 if __name__ == '__main__':

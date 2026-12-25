@@ -15,7 +15,7 @@ from released_random import released_hasher
 @pytest.fixture(scope='module')
 def oracle():
     root=Path(os.environ.get('DSV41_REFERENCE',
-        '/mnt/data/kw/models/DeepSeek-V4.1-Flash/inference'))
+        os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint') + '/inference'))
     if not (root/'engram.py').is_file():
         pytest.skip('official Engram reference not installed')
     spec=importlib.util.spec_from_file_location('released_engram_reference',root/'engram.py')

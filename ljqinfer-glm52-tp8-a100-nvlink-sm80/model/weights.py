@@ -17,6 +17,7 @@ is decided in model.py from the layer index (it is hard-wired to this model).
     w.mtp                                    # MTP | None (layer 78 speculative head)
 """
 from __future__ import annotations
+import os
 from dataclasses import dataclass
 from pathlib import Path
 import numpy as np
@@ -263,7 +264,7 @@ def load_tp8(model_path, *, load_head=True, load_mtp=True, progress=False) -> We
 if __name__ == '__main__':
     import sys
     mp = sys.argv[1] if len(sys.argv) > 1 else \
-        '/mnt/data/kw/models/huihui-ai/Huihui-GLM-5.2-abliterated-GGUF/UD-Q3_K_M'
+        os.environ.get('GLM52_WEIGHTS', '/path/to/glm52_weights')
     w = load_tp8(mp, progress=True)
     print('layers', len(w.layers))
     print('embed', [tuple(x.shape) for x in w.embed[:1]], w.embed[0].dtype)

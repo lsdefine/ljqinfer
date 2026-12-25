@@ -1,13 +1,13 @@
 # GLM53 · TP8 · A100 NVLink / sm80
 
-源仓：node09 `/mnt/data/kw/ljqinfer_glm53_tp8`；源提交：`33227221986f1ae5b6c848016f489f888c53b81e`。
+源仓：node09 `.`；源提交：`33227221986f1ae5b6c848016f489f888c53b81e`。
 
 ## 运行与构建
 
 - GLM-5.3，8×A100 NVLink，TP8；DFlash2，Q8 verify（anchor + 7 drafts）。
-- 原 FP8 模型 `/mnt/data2/kw/GLM-5.3-UNCENSORED-FP8`、routed MoE G64 INT4 缓存 `/mnt/data2/kw/glm53_int4_tp8`、draft `/mnt/data2/kw/GLM-5.3-DFlash2` 均为外部依赖；不是全模型 INT4，原模型不可删除。
+- 原 FP8 模型 `$GLM53_WEIGHTS`、routed MoE G64 INT4 缓存 `$GLM53_INT4`、draft `$GLM53_DRAFT` 均为外部依赖；不是全模型 INT4，原模型不可删除。
 - 在匹配的 Linux / CUDA / PyTorch / Triton 环境运行 `python -m ops.build_selected`；算子产物和 `ops/selected_ops.lock.json` 在部署机生成，其余 JIT 构建按源码执行。
-- 启动入口 `start_tp8_service.sh`：默认 Python `/mnt/data/kw/anaconda3/bin/python`，engine RPC 62001；部署前核对路径、依赖、GPU、端口和 API 鉴权。
+- 启动入口 `start_tp8_service.sh`：默认 Python `python`，engine RPC 62001；部署前核对路径、依赖、GPU、端口和 API 鉴权。
 - 默认采样 `temperature=0.5, top_p=0.95`；显式 `temperature=0` 保持贪心。采样路径限制回复内再次生成 assistant 角色头，这是结构约束，不是未约束的原始采样分布。
 
 ## 思考预算与终止状态

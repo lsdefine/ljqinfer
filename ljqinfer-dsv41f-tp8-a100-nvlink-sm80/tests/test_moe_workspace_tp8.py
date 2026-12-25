@@ -7,7 +7,7 @@ import os
 import pytest
 import torch
 
-WEIGHTS = os.environ.get('DSV41F_WEIGHTS', '/mnt/data/kw/models/DeepSeek-V4.1-Flash')
+WEIGHTS = os.environ.get('DSV41F_WEIGHTS', '/path/to/checkpoint')
 pytestmark = pytest.mark.skipif(not (torch.cuda.is_available() and os.path.isdir(WEIGHTS)),
                                 reason='released checkpoint and CUDA required')
 
@@ -39,7 +39,7 @@ def test_routed_workspace_matches_bank_oracle_and_captures(length):
     torch.cuda.set_device(device)
     c = released_config()
     weights = CheckpointWeights(WEIGHTS, device, 0)
-    weights.load_experts()
+    weights.load_experts(layers=(0,))
 
     class Serial:
         rank = 0
@@ -74,3 +74,34 @@ def test_routed_workspace_matches_bank_oracle_and_captures(length):
     torch.cuda.synchronize()
     replayed = oracle(c, x, ids, p, *banks)
     assert (captured-replayed).norm()/replayed.norm() < 0.06
+
+    # A hot expert may own all 128 rows. Capture with uniform routing,
+    # then cross several 16-row tile boundaries without recapturing.
+    op.fused = True
+    fused_graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(fused_graph):
+        packed = op(x, ids, p)
+    for hot in (0, 15, 16, 17, 65, 128):
+        ids[:hot] = torch.arange(ids.size(1), device=device)
+        op.fused = False
+        expected = op(x, ids, p).clone()
+        # Both paths return a view of op.out. A missing replay must fail.
+        packed.fill_(float('nan'))
+        fused_graph.replay()
+        assert torch.equal(packed, expected)
+
+
+@pytest.mark.parametrize('experts', [17, 384, 512])
+def test_route_stable_across_warps_and_blocks(experts):
+    from ops.prefill.moe_workspace import modules
+    route = modules()[-1]
+    gen = torch.Generator(device='cuda').manual_seed(33)
+    ids = torch.randint(5, 5 + experts, (513, 6), generator=gen, device='cuda')
+    ids[:255] = 5
+    size = ids.numel()
+    token, choice, counts, offsets, scratch = [ids.new_empty(n) for n in
+        (size, size, experts, experts + 1, ((size + 1023) // 1024) * experts)]
+    route.route(ids, 5, experts, token, choice, counts, offsets, scratch)
+    assert torch.equal(token * 6 + choice, ids.flatten().argsort(stable=True))
+    assert torch.equal(counts, torch.bincount(ids.flatten() - 5, minlength=experts))
+    assert offsets[0] == 0 and torch.equal(offsets[1:], counts.cumsum(0))

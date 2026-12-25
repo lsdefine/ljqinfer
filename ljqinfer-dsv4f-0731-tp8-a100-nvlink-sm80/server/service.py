@@ -25,7 +25,7 @@ from tokenizers import Tokenizer
 __all__ = ["ServiceLayer", "ServiceError", "GenerationResult", "SurfaceParser"]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_TOKENIZER = "/mnt/data/kw/models/DeepSeek-V4-Flash-0731/tokenizer.json"
+DEFAULT_TOKENIZER = os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights') + '/tokenizer.json'
 
 # Surface tokens of GLM-5.2, confirmed against GGUF metadata + tokenizer.
 TOKEN_EOS = 1          # <|endoftext|>

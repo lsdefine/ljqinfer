@@ -51,7 +51,7 @@ try:
     log('last-token top5:', list(zip(idx.tolist(), [round(v, 3) for v in vals.tolist()])))
     log('main_hidden', None if main_hidden is None else tuple(main_hidden.shape))
     from tokenizers import Tokenizer
-    tk = Tokenizer.from_file('/mnt/data/kw/models/DeepSeek-V4-Flash-0731/tokenizer.json')
+    tk = Tokenizer.from_file(os.environ.get('DSV4_WEIGHTS', '/path/to/dsv4_weights') + '/tokenizer.json')
     log('top5 decoded:', [tk.decode([i]) for i in idx.tolist()])
     log('SMOKE FWD OK')
 except Exception:

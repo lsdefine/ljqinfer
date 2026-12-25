@@ -26,7 +26,7 @@ struct RowInput {
   const int64_t *old_ids,*new_ids,*positions;
   int old_width,new_width,rows;
   int64_t ids_stride, positions_stride, begin, key_count, ratio;
-  bool implicit_ids,mask;
+  bool implicit_ids,mask,ordered;
   __device__ int64_t id(int r,int i) const {
     if(i<old_width) return old_ids[(int64_t)r*old_width+i];
     int j=i-old_width;
@@ -54,14 +54,26 @@ __global__ void radix_rows(RowInput in,float* out_s,int64_t* out_i,int take,bool
   __shared__ union { typename IdSort::TempStorage ids; typename ScoreSort::TempStorage scores; } temp;
   unsigned long long ik[ITEMS]; unsigned sk[ITEMS]; int offsets[ITEMS];
   int r=blockIdx.x,n=in.old_width+in.new_width;
-  #pragma unroll
-  for(int j=0;j<ITEMS;++j) {
-    int i=threadIdx.x*ITEMS+j; offsets[j]=i;
-    int64_t id=i<n ? in.id(r,i) : -1;
-    ik[j]=i<n ? (id<0 ? (unsigned long long)LLONG_MAX : (unsigned long long)id) : ULLONG_MAX;
+  if (in.ordered) {
+    // The previous tile already breaks score ties by ascending ID. Every
+    // real old ID precedes every new ID. Move initial -inf/-1 sentinels
+    // behind new candidates; the first full tile displaces all sentinels.
+    #pragma unroll
+    for(int j=0;j<ITEMS;++j) {
+      int i=threadIdx.x*ITEMS+j;
+      offsets[j]=(in.begin || i>=n) ? i :
+          (i<in.new_width ? i+in.old_width : i-in.new_width);
+    }
+  } else {
+    #pragma unroll
+    for(int j=0;j<ITEMS;++j) {
+      int i=threadIdx.x*ITEMS+j; offsets[j]=i;
+      int64_t id=i<n ? in.id(r,i) : -1;
+      ik[j]=i<n ? (id<0 ? (unsigned long long)LLONG_MAX : (unsigned long long)id) : ULLONG_MAX;
+    }
+    IdSort(temp.ids).Sort(ik,offsets);
+    __syncthreads();
   }
-  IdSort(temp.ids).Sort(ik,offsets);
-  __syncthreads();
   #pragma unroll
   for(int j=0;j<ITEMS;++j) sk[j]=offsets[j]<n ? score_order(in.score(r,offsets[j])) : 0xffffffffu;
   ScoreSort(temp.scores).Sort(sk,offsets);
@@ -93,7 +105,7 @@ static std::vector<Tensor> launch_sort(RowInput in,const Tensor& scores,int take
 }
 std::vector<Tensor> merge(Tensor best,Tensor old_ids,Tensor scores,Tensor ids,
                          Tensor positions,int64_t begin,int64_t key_count,int64_t ratio,
-                         bool implicit_ids,bool final,Tensor out_scores,Tensor out_ids) {
+                         bool implicit_ids,bool final,Tensor out_scores,Tensor out_ids, bool ordered) {
   check(best,at::kFloat);check(old_ids,at::kLong);check(scores,at::kFloat);
   check(positions,at::kLong);same(best,old_ids);same(best,scores);same(best,positions);
   TORCH_CHECK(best.dim()==2 && best.sizes()==old_ids.sizes() && scores.dim()==2
@@ -110,7 +122,13 @@ std::vector<Tensor> merge(Tensor best,Tensor old_ids,Tensor scores,Tensor ids,
   in.old_width=best.size(1);in.new_width=scores.size(1);in.rows=best.size(0);
   in.new_ids=implicit_ids?nullptr:ids.data_ptr<int64_t>();in.ids_stride=implicit_ids?0:ids.stride(0);
   in.positions_stride=positions.stride(0);in.begin=begin;in.key_count=key_count;in.ratio=ratio;
-  in.implicit_ids=implicit_ids;in.mask=true;
+  in.implicit_ids=implicit_ids;in.mask=true;in.ordered=ordered;
   return launch_sort(in,scores,in.old_width,final,out_scores,out_ids);
 }
-PYBIND11_MODULE(TORCH_EXTENSION_NAME,m){m.def("merge",&merge); }
+PYBIND11_MODULE(TORCH_EXTENSION_NAME,m) {
+  namespace py = pybind11;
+  m.def("merge", &merge, py::arg("best"), py::arg("old_ids"), py::arg("scores"),
+        py::arg("ids"), py::arg("positions"), py::arg("begin"), py::arg("key_count"),
+        py::arg("ratio"), py::arg("implicit_ids"), py::arg("final"), py::arg("out_scores"),
+        py::arg("out_ids"), py::arg("ordered")=false);
+}

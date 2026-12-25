@@ -3,6 +3,7 @@ import json, threading, uuid
 from queue import Queue
 from types import SimpleNamespace
 import requests
+import numpy as np
 
 class BackendUnavailable(RuntimeError):
     pass
@@ -41,17 +42,25 @@ class RemoteStrategy:
 
     def query(self, input_ids, max_new_tokens, temperature=1.0, image_payload=None):
         out, rid = Queue(), "rpc_" + uuid.uuid4().hex[:16]
-        response = requests.post(f"{self.base}/generate", stream=True,
-            json={"request_id": rid, "input_ids": list(input_ids),
-                  "max_new_tokens": max_new_tokens,
-                  "temperature": temperature,
-                  **({"image_payload": image_payload} if image_payload is not None else {})}, timeout=(3, 300))
+        meta = dict(request_id=rid, max_new_tokens=max_new_tokens, temperature=temperature)
+        if image_payload is None:
+            # Internal text RPC only. Explicit little-endian signed 32-bit IDs.
+            data = np.asarray(input_ids, dtype='<i4')
+            if data.ndim != 1:
+                raise ValueError('expected one prompt')
+            response = requests.post(f"{self.base}/generate/ids", params=meta,
+                data=data.tobytes(), headers={'Content-Type': 'application/octet-stream'},
+                stream=True, timeout=(3, 1800))
+        else:
+            response = requests.post(f"{self.base}/generate", stream=True,
+                json=dict(meta, input_ids=list(input_ids), image_payload=image_payload),
+                timeout=(3, 1800))
         response.raise_for_status()
         out.request_id, out.metrics, out.queue_depth_on_submit = rid, None, 0
         out.cancel_handle = handle = _Handle(self.base, rid)
         def pump():
             try:
-                for line in response.iter_lines(chunk_size=1):
+                for line in response.iter_lines(chunk_size=4096):
                     if not line: continue
                     event = json.loads(line)
                     if event.get("type") == "prefill":

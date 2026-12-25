@@ -1,9 +1,11 @@
 #include "ops.h"
 #include "decode_reduce.h"
+#include <maca_fp16.h>
 namespace {
 using U=unsigned short;using F=float;
 __device__ F f(U u){return __uint_as_float(unsigned(u)<<16);}
 __device__ U bits(F x){unsigned u=__float_as_uint(x);return (u+32767+((u>>16)&1))>>16;}
+__device__ __forceinline__ U f2h(F x){__half h=__float2half_rn(x);return *reinterpret_cast<const U*>(&h);}
 __device__ F sum256(F v,F*sh){int t=threadIdx.x;sh[t]=v;__syncthreads();for(int d=128;d;d/=2){if(t<d)sh[t]+=sh[t+d];__syncthreads();}v=sh[0];__syncthreads();return v;}
 __global__ void rms(U*x,const U*w,int k){int t=threadIdx.x;x+=blockIdx.x*k;F a=0;__shared__ F sh[256];for(int j=t;j<k;j+=256)a+=f(x[j])*f(x[j]);a=rsqrtf(sum256(a,sh)/k+1e-20f);for(int j=t;j<k;j+=256)x[j]=bits(f(x[j])*a*f(w[j]));}
 __global__ void rot(U*x,int heads,int start,int inv){int i=blockIdx.x,t=threadIdx.x;F a=(start+i/heads)*(inv?-1.f:1.f)*powf(10000.f,-t/32.f);U*p=x+i*512+448+t*2;F u=f(p[0]),v=f(p[1]),s=sinf(a),c=cosf(a);p[0]=bits(u*c-v*s);p[1]=bits(u*s+v*c);}
@@ -183,5 +185,92 @@ extern "C" int ljq_qakv_prepare_xp(const U* qkr, const F* qw, const F* kvw, cons
         case 12: qakv_prep_fused_xp_k<12><<<dim3(2, rows), 256, 0, st>>>(qkr, qw, kvw, freq, qn, kv, qn_xp, qn_xs, eps); break;
         default: return -1;
     }
+    return mcGetLastError();
+}
+
+namespace {
+__global__ void qakv_prep_fused_fp8_xp_k(const U*__restrict__ x, const F*__restrict__ qw,
+                                         const F*__restrict__ kvw, const F*__restrict__ freq,
+                                         U*__restrict__ qn, U*__restrict__ kv,
+                                         uint4*__restrict__ qxp, F*__restrict__ qxs,
+                                         int M, F eps) {
+    __shared__ F sh[256];
+    int row = blockIdx.x, t = threadIdx.x;
+    if (blockIdx.y == 1) {
+        if (row < M) {
+            prepare_kv(x + (size_t)row * 1792 + 1280, kvw, freq + (size_t)row * 64, kv + (size_t)row * 512, eps, sh);
+        }
+        return;
+    }
+    int mt = (M + 15) >> 4;
+    int m_tile = row >> 4, r_loc = row & 15;
+    if (row >= M) {
+        uint4 zero = make_uint4(0, 0, 0, 0);
+        if (t < 160) {
+            int k32 = t >> 2, k_grp = t & 3;
+            qxp[((size_t)k32 * mt + m_tile) * 64 + ((k_grp << 4) | r_loc)] = zero;
+        }
+        return;
+    }
+    const U* xr = x + (size_t)row * 1792;
+    U* qo = qn + (size_t)row * 1280;
+    F va[4], vb[4];
+    F qsq = 0.f;
+    if (t < 160) {
+        int k32 = t >> 2, k_grp = t & 3;
+        int c0 = k32 * 32 + k_grp * 4;
+        int c1 = c0 + 16;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            F a = f(xr[c0 + j]), b2 = f(xr[c1 + j]);
+            va[j] = a; vb[j] = b2;
+            qsq += a * a + b2 * b2;
+        }
+    }
+    F qrms = rsqrtf(decode_reduce256(qsq, sh) / 1280.f + eps);
+    U ba[4], bb[4];
+    F amax = 0.f;
+    if (t < 160) {
+        int k32 = t >> 2, k_grp = t & 3;
+        int c0 = k32 * 32 + k_grp * 4;
+        int c1 = c0 + 16;
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            U ua = bits(va[j] * qrms * qw[c0 + j]);
+            U ub = bits(vb[j] * qrms * qw[c1 + j]);
+            qo[c0 + j] = ua; qo[c1 + j] = ub;
+            ba[j] = ua; bb[j] = ub;
+            amax = fmaxf(amax, fabsf(f(ua)));
+            amax = fmaxf(amax, fabsf(f(ub)));
+        }
+    }
+    __syncthreads();
+    F mx = decode_reduce256<true>(amax, sh);
+    F sc = (mx > 32768.0f) ? (mx / 32768.0f) : 1.0f;
+    if (t == 0) qxs[row] = sc;
+    F inv = (sc == 1.0f) ? 1.0f : (1.0f / sc);
+    if (t < 160) {
+        int k32 = t >> 2, k_grp = t & 3;
+        U h0 = f2h(f(ba[0]) * inv);
+        U h1 = f2h(f(ba[1]) * inv);
+        U h2 = f2h(f(ba[2]) * inv);
+        U h3 = f2h(f(ba[3]) * inv);
+        U h4 = f2h(f(bb[0]) * inv);
+        U h5 = f2h(f(bb[1]) * inv);
+        U h6 = f2h(f(bb[2]) * inv);
+        U h7 = f2h(f(bb[3]) * inv);
+        int dst_lane = (k_grp << 4) | r_loc;
+        qxp[((size_t)k32 * mt + m_tile) * 64 + dst_lane] = make_uint4(
+            (unsigned int)h0 | ((unsigned int)h1 << 16),
+            (unsigned int)h2 | ((unsigned int)h3 << 16),
+            (unsigned int)h4 | ((unsigned int)h5 << 16),
+            (unsigned int)h6 | ((unsigned int)h7 << 16));
+    }
+}
+}
+extern "C" int ljq_qakv_prepare_fp8_xp(const U* x,const F* qw,const F* kvw,const F* freq,U* qn,U* kv,unsigned char* qn_xp,F* qn_xs,int batch,F eps,mcStream_t s){
+    int M = 6*batch;
+    int mt = (M + 15) >> 4;
+    qakv_prep_fused_fp8_xp_k<<<dim3(mt*16,2),256,0,s>>>(x,qw,kvw,freq,qn,kv,(uint4*)qn_xp,qn_xs,M,eps);
     return mcGetLastError();
 }

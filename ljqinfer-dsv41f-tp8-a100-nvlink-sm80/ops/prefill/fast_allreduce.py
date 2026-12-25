@@ -1,9 +1,4 @@
-"""One-shot NVLink all-reduce for decode-sized activations.
-
-NCCL costs ~35us for the 61KB [6,5120] BF16 reduction decode issues ~83 times
-per round; the one-shot exchange over IPC-shared buffers costs ~24us.  Larger
-tensors keep using NCCL, which wins again once bandwidth, not latency, rules.
-"""
+"""TP8 NVLink push all-reduce for decode. Two banks of eight inboxes per GPU."""
 from functools import lru_cache
 from pathlib import Path
 import os
@@ -29,7 +24,7 @@ class FastAllReduce:
     def __init__(self, group=None, device=None):
         self.world, self.rank = dist.get_world_size(group), dist.get_rank(group)
         self.mod = extension()
-        blob = self.mod.ipc_alloc(self.FLAG_BYTES + self.CAPACITY)
+        blob = self.mod.ipc_alloc(self.FLAG_BYTES + 16 * self.CAPACITY)
         base, handle = blob[0], blob[1:]
         handles = [None]*self.world
         dist.all_gather_object(handles, handle, group=group)
@@ -40,7 +35,7 @@ class FastAllReduce:
         self.calls = 0
 
     def eligible(self, tensor):
-        return (tensor.dtype == torch.bfloat16 and tensor.is_contiguous()
+        return (self.world == 8 and tensor.dtype == torch.bfloat16 and tensor.is_contiguous()
                 and tensor.numel() % 8 == 0
                 and tensor.numel()*2 <= self.CAPACITY
                 and tensor.device == self.device)

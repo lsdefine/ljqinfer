@@ -3,6 +3,7 @@
 Final rank-local layouts are snapshotted through the weight cache, so a warm
 engine start maps packed units instead of re-slicing the released checkpoint.
 """
+import os
 from contextlib import ExitStack
 from pathlib import Path
 import hashlib
@@ -14,7 +15,7 @@ from model.wcache import WeightCache, identity
 from model.engram_weights import HostEngram
 
 # Final-layout units live in shared memory: a warm start maps, never repacks.
-CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f'
+CACHE_ROOT = os.environ.get('DSV41F_RANK_CACHE', os.path.expanduser('~/.cache/ljqinfer/dsv41f/rank_cache'))
 
 
 class _RawView:

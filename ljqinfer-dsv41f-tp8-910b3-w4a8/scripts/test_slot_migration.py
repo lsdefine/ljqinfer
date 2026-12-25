@@ -10,6 +10,7 @@ Run with the TP8 backend stopped; needs eight free devices:
   PYTHONPATH=. torchrun --nproc_per_node=8 --master_port=29573 \
       scripts/test_slot_migration.py
 """
+import os
 import json
 import random
 import sys
@@ -21,7 +22,7 @@ from strategy import decode_worker as worker
 PROMPT_LEN, STEPS, MIGRATE_AT = 300, 40, 8
 
 
-MODEL_ROOT = '/data/models/DeepSeek-V4.1-Flash-1017-w4a8-Ascend'
+MODEL_ROOT = os.environ.get('MODEL_ROOT', '/path/to/checkpoint')
 
 TEXT = (
     'The following is a short technical note about memory systems. '

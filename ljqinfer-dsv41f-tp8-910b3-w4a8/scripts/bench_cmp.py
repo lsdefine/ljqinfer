@@ -5,6 +5,7 @@ The only honest way to compare a 1P1D pair against two lone machines is to
 drive both with the same prompt, the same output length and the same clock,
 and to read throughput off what the server itself reports per request.
 """
+import os
 import argparse, json, statistics, sys, threading, time, urllib.request
 
 ASK = ("Write a complete, production quality Python implementation of a "
@@ -65,10 +66,11 @@ def main():
     ap.add_argument('--urls', required=True)        # comma separated, load is split round robin
     ap.add_argument('--conc', type=int, required=True)
     ap.add_argument('--max-tokens', type=int, default=300)
-    ap.add_argument('--key', default='devkey')
+    ap.add_argument('--key', default=os.environ.get('OPENAI_API_KEY'))
     ap.add_argument('--label', default='')
     ap.add_argument('--fill', type=int, default=0)
     a = ap.parse_args()
+    if not a.key: ap.error("Set OPENAI_API_KEY or supply --key")
     global FILL
     FILL = a.fill
     urls = [u for u in a.urls.split(',') if u]

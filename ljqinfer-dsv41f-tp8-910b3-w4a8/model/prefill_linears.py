@@ -18,10 +18,14 @@ def projection(weights, name, x):
 
 class Linears:
     def __init__(self, weights, layer):
+        self.prepared = {}
         self.weights, self.prefix = weights, f'layers.{layer}.'
 
     def __call__(self, short, x):
         name = self.prefix + NAMES[short]
+        dense = self.prepared.get(name)
+        if dense is not None:
+            return linear(x, dense)
         if short in ('c_wkv', 'c_wgate') and self.prefix + NAMES['c_wgate'] + '.weight' in self.weights:
             return projection(self.weights, name, x.float())
         return projection(self.weights, name, x)

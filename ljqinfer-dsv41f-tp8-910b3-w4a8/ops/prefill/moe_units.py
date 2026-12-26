@@ -14,6 +14,17 @@ def dispatch_quant(x, ids, *, experts):
     """BF16[T,D], INT64[T,K] -> (INT8 rows, FP32 scales, INT64 counts/order)."""
     if experts > 2 ** 24:
         raise ValueError('expert IDs exceed exact FP32 sort range')
+    if (x.device.type == 'npu' and x.shape[1] == 5120 and experts == 384
+            and ids.shape == (len(x), 6) and 0 < len(x) <= 8448):
+        # Preserve the original quantizer: the fused BF16 mode rounds
+        # differently. row_idx_type=1 maps sorted pairs to token-major pairs.
+        import torch_npu
+        raw, scale = ops.dynamic_quant(x)
+        routed, order, counts, scales = torch_npu.npu_moe_init_routing_v2(
+            raw, ids.int(), scale=scale, active_num=ids.numel(), expert_num=experts,
+            expert_tokens_num_type=1, expert_tokens_num_flag=True, quant_mode=-1,
+            active_expert_range=[0, experts], row_idx_type=1)
+        return routed, scales, counts, order.long()
     flat = ids.flatten()
     order = flat.float().argsort(stable=True)
     raw, scale = ops.dynamic_quant(x)
@@ -69,8 +80,8 @@ def grouped_linear_combine(quantized, weight, scale, bias, token_scale, counts, 
 
     Owns the GMM temporary; large chunks avoid BF16 materialization. TP stays outside.
     """
-    # Keep short-chunk latency; fusion is validated for 4096/8192 tokens.
-    if order.numel() < 4096 * 6:
+    # Avoid a 120 MiB BF16 temporary near 2K; retain the small-T path.
+    if order.numel() < 1024 * 6:
         return combine(grouped_linear(quantized, weight, scale, bias, token_scale, counts), order)
     values = ops.grouped_int4(quantized, weight, scale, bias, token_scale, counts)
     inverse = torch.empty_like(order)

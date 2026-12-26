@@ -72,16 +72,16 @@ struct Vec {
 // slots/start/active INT64[B]; sink FP32[H]. Device slots/start must be valid;
 // inactive or invalid slots produce zero. Caller owns lifetimes and ordering.
 // This leaf neither quantizes KV nor publishes any persistent state.
-// Isolated target attention candidate: 16 keys / AIV-local tile.
-// No GM workspace, no host effective length, and no change to other kernels.
-// Explicit UB: 87424 bytes (71040 FP32 + 16384 BF16), excluding compiler stack.
-// --- v14: head-group shared KV tile -------------------------------------
-// Identical per-head numerics; one resolved KV tile is loaded and cast once,
-// then consumed by G queries of the same (b,t).
+// Each head retains its own score + max/sum, so vector-scalar handoffs
+// are per group, not per head. Queries share one KV tile and cast.
+// At K=32, G=4: 37856 FP32 and 16384 BF16 elements in UB.
 template<int G> struct TargetAttentionTile {
     static constexpr int K = TILEROWS;
     static constexpr int D = 512;
-    static constexpr int NF = 2*G*D + 2*K*D + K*8 + 64 + K*8 + 32;
+    // Stagger the five large UB slices by 128 bytes on 910B2.
+    static constexpr int P = 32;
+    static constexpr int NF = 5*P + 2*G*D + 2*K*D + K*8 + G*64 + K*8 + G*16;
+    static_assert(NF*4 + K*D*2 <= 192*1024, "attention tile exceeds UB");
     TPipe pipe;
     TBuf<TPosition::VECCALC> fb, bb;
     LocalTensor<float> q, acc, kv, work, part, score, broad, stat;
@@ -89,9 +89,9 @@ template<int G> struct TargetAttentionTile {
     __aicore__ inline TargetAttentionTile() {
         pipe.InitBuffer(fb, NF*4);
         pipe.InitBuffer(bb, K*D*2);
-        q = fb.Get<float>(); acc = q[G*D]; kv = acc[G*D];
-        work = kv[K*D]; part = work[K*D]; score = part[K*8];
-        broad = score[64]; stat = broad[K*8];
+        q = fb.Get<float>(); acc = q[G*D+P]; kv = acc[G*D+P];
+        work = kv[K*D+P]; part = work[K*D+P]; score = part[K*8+P];
+        broad = score[G*64]; stat = broad[K*8];
         bf = bb.Get<bfloat16_t>();
     }
     // Queries of one (b,t) head group are contiguous BF16[H,512] rows.
@@ -114,52 +114,81 @@ template<int G> struct TargetAttentionTile {
         PipeBarrier<PIPE_V>();
         fence<HardEvent::V_MTE2>();
     }
-    __aicore__ inline void consume(int n, int g, float& mx, float& den) {
-        for(int c=0; c<D; c+=64)
-            Mul(work[c], kv[c], q[g*D+c], uint64_t(64), uint8_t(n),
-                BinaryRepeatParams(1,1,1,64,64,0));
-        PipeBarrier<PIPE_V>();
-        for(int s=0;s<n;s+=16){ int m=n-s; if(m>16)m=16;
-            WholeReduceSum(part[s*8], work[s*512], int32_t(64), int32_t(m*8), 1, 1, 8); }
-        PipeBarrier<PIPE_V>();
-        Duplicate(score, -__builtin_inff(), int32_t(64));
-        PipeBarrier<PIPE_V>();
-        WholeReduceSum(score, part, int32_t(8), int32_t(n), 1, 1, 1);
-        PipeBarrier<PIPE_V>();
-        Muls(score, score, 0.04419417382415922f, int32_t(K));
-        PipeBarrier<PIPE_V>();
-        WholeReduceMax(stat, score, int32_t(n), 1, 1, 1, 8,
-                       ReduceOrder::ORDER_ONLY_VALUE);
+    // Specialize complete multi-head tiles; single-head uses dynamic n.
+    // Per-head reductions and online softmax update order are unchanged.
+    template<bool full> __aicore__ inline void consume_group(int n, int ge, float* mx, float* den) {
+        if constexpr(full) { ge=G; if constexpr(G>1) n=K; }
+        // Separate slots avoid clobbering another head across V/S fences.
+        float next[G], delta[G], alpha[G];
+        for(int g=0;g<ge;++g) {
+            auto sc = score[g*64];
+            Duplicate(sc, -__builtin_inff(), int32_t(64));
+            for(int c=0; c<D; c+=64)
+                Mul(work[c], kv[c], q[g*D+c], uint64_t(64), uint8_t(n),
+                    BinaryRepeatParams(1,1,1,64,64,0));
+            PipeBarrier<PIPE_V>();
+            if constexpr(full && G>1 && K==32) {
+                // Keep the 64 -> 8 -> 1 reduction tree. Split 256 repeats
+                // into two legal groups before reducing all 32 rows.
+                WholeReduceSum(part,work,64,128,1,1,8);
+                WholeReduceSum(part[128],work[8192],64,128,1,1,8);
+                PipeBarrier<PIPE_V>();
+                BlockReduceSum(sc,part,4,64,1,1,8);
+                PipeBarrier<PIPE_V>();
+            } else {
+                for(int s=0;s<n;s+=16){ int m=n-s; if(m>16)m=16;
+                    WholeReduceSum(part[s*8], work[s*512], int32_t(64), int32_t(m*8), 1, 1, 8); }
+                PipeBarrier<PIPE_V>();
+                WholeReduceSum(sc, part, int32_t(8), int32_t(n), 1, 1, 1);
+                PipeBarrier<PIPE_V>();
+            }
+            Muls(sc, sc, 0.04419417382415922f, int32_t(K));
+            PipeBarrier<PIPE_V>();
+            WholeReduceMax(stat[g*16], sc, int32_t(n), 1, 1, 1, 8,
+                           ReduceOrder::ORDER_ONLY_VALUE);
+        }
         fence<HardEvent::V_S>();
-        float next = hi(mx, stat.GetValue(0));
+        for(int g=0;g<ge;++g) {
+            next[g]=hi(mx[g], stat.GetValue(g*16));
+            delta[g]=mx[g]==next[g]?0.f:mx[g]-next[g];
+        }
         fence<HardEvent::S_V>();
-        Adds(score, score, -next, int32_t(K));
-        Duplicate(score[32], mx==next ? 0.f : mx-next, int32_t(8));
+        for(int g=0;g<ge;++g) {
+            auto sc = score[g*64];
+            Adds(sc, sc, -next[g], int32_t(K));
+            Duplicate(sc[32], delta[g], int32_t(8));
+        }
         PipeBarrier<PIPE_V>();
-        Exp(score, score, int32_t(64));
+        // One vector issue for all heads, including each rescale lane.
+        Exp(score, score, int32_t(ge*64));
         PipeBarrier<PIPE_V>();
-        WholeReduceSum(stat[8], score, int32_t(n), 1, 1, 1, 8);
-        Brcb(broad, score, uint8_t(K/8), BrcbRepeatParams(1,8));
-        PipeBarrier<PIPE_V>();
+        for(int g=0;g<ge;++g) {
+            auto sc = score[g*64];
+            WholeReduceSum(stat[g*16+8], sc, int32_t(n), 1, 1, 1, 8);
+        }
         fence<HardEvent::V_S>();
-        float alpha = mx==next ? 1.f : score.GetValue(32);
-        float tile_den = stat.GetValue(8);
+        for(int g=0;g<ge;++g) {
+            alpha[g]=mx[g]==next[g]?1.f:score.GetValue(g*64+32);
+            den[g]=den[g]*alpha[g]+stat.GetValue(g*16+8);
+            mx[g]=next[g];
+        }
         fence<HardEvent::S_V>();
-        if(n<K) Duplicate(work[n*D], 0.f, int32_t((K-n)*D));
-        for(int c=0; c<D; c+=64)
-            Mul(work[c], kv[c], broad, uint64_t(64), uint8_t(n),
-                BinaryRepeatParams(1,1,0,64,64,1));
-        PipeBarrier<PIPE_V>();
-        for(int rows=K/2; rows>0; rows/=2) {
-            Add(work, work, work[rows*D], int32_t(rows*D));
+        for(int g=0;g<ge;++g) {
+            Muls(acc[g*D], acc[g*D], alpha[g], int32_t(D));
+            Brcb(broad, score[g*64], uint8_t(K/8), BrcbRepeatParams(1,8));
+            PipeBarrier<PIPE_V>();
+            if(n<K) Duplicate(work[n*D], 0.f, int32_t((K-n)*D));
+            for(int c=0; c<D; c+=64)
+                Mul(work[c], kv[c], broad, uint64_t(64), uint8_t(n),
+                    BinaryRepeatParams(1,1,0,64,64,1));
+            PipeBarrier<PIPE_V>();
+            for(int rows=K/2; rows>0; rows/=2) {
+                Add(work, work, work[rows*D], int32_t(rows*D));
+                PipeBarrier<PIPE_V>();
+            }
+            Add(acc[g*D], acc[g*D], work, int32_t(D));
             PipeBarrier<PIPE_V>();
         }
-        Muls(acc[g*D], acc[g*D], alpha, int32_t(D));
-        PipeBarrier<PIPE_V>();
-        Add(acc[g*D], acc[g*D], work, int32_t(D));
-        PipeBarrier<PIPE_V>();
-        den = den*alpha + tile_den;
-        mx = next;
     }
     __aicore__ inline void store(__gm__ bfloat16_t* p, int ge) {
         GlobalTensor<bfloat16_t> g; g.SetGlobalBuffer(p);
@@ -241,7 +270,8 @@ template<int RATIO, int G, bool SEG> __global__ __aicore__ void swa_q6(GM_ADDR q
                 if(run_rows) v.load_run(run,run_offset,run_rows);
                 if(n) {
                     v.cast_tile(n);
-                    for(int g=0;g<ge;++g) v.consume(n,g,mx[g],den[g]);
+                    if(ge==G && (G==1 || n==T::K)) v.template consume_group<true>(n,ge,mx,den);
+                    else v.template consume_group<false>(n,ge,mx,den);
                 }
             }
             for(int g=0;g<ge;++g) {
@@ -259,6 +289,9 @@ static inline void launch_attention(void* stream, void* q, void* ring, void* pen
         int batch, int heads, int nslots, int modulus, int pad,
         void* bank, void* table, void* cp, void* ids, int pages, int maxpages, int rpp) {
     int blocks=(batch*6*((heads+G-1)/G)+1)/2; if(blocks>40)blocks=40;
+    // On 910B2 stripe TP8 B4..8 across at most one wave of 48 AIVs.
+    // The kernel strides by 2*blocks; extra blocks otherwise leave a tail wave.
+    if(heads==8 && batch>=4 && batch<=8 && blocks>24)blocks=24;
     swa_q6<R,G,SEG><<<(2*blocks),nullptr,stream>>>((uint8_t*)q,(uint8_t*)ring,(uint8_t*)pending,
         (uint8_t*)slots,(uint8_t*)start,(uint8_t*)active,(uint8_t*)sink,(uint8_t*)out,
         batch,heads,nslots,modulus,pad,blocks,(uint8_t*)bank,(uint8_t*)table,(uint8_t*)cp,
@@ -267,7 +300,11 @@ static inline void launch_attention(void* stream, void* q, void* ring, void* pen
 
 template<int R, typename... Args>
 static inline void dispatch_attention(int batch, int heads, Args... args) {
-    if(heads==8 && batch>=12) launch_attention<R,4>(args...);
+    // TP8 B1: 6 tokens x 8 independent heads fill 48 vector lanes.
+    // Share KV across four heads for B3/4,7/8; B5/6 use two to avoid a tail wave.
+    if(heads==8 && batch==1) launch_attention<R,1,true>(args...);
+    else if(heads==8 && batch==3) launch_attention<R,4,true>(args...);
+    else if(heads==8 && (batch==4 || batch==7 || batch==8 || batch>=12)) launch_attention<R,4>(args...);
     else if(heads==8 && batch>=6) launch_attention<R,2,true>(args...);
     else launch_attention<R,HEADGROUP>(args...);
 }

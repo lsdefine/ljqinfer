@@ -57,7 +57,7 @@ def source_append(x, *, linear, norm_weight, index_norm_weight, eps, ratio,
 def attention_finish(out, freqs, *, linear, comm, dtype, library=None):
     """Inverse RoPE, low-rank output projection, FP32 TP sum, output rounding."""
     n = out.shape[0]
-    if n >= 1024 and (n & 3) == 0 and out.device.type == 'npu' and getattr(comm, 'world', 1) > 1:
+    if n >= 1024 and out.device.type == 'npu' and getattr(comm, 'world', 1) > 1:
         lane = getattr(comm, '_attn_pipe_lane', None)
         if lane is None:
             lane = (torch.npu.Stream(device=out.device),
@@ -66,10 +66,10 @@ def attention_finish(out, freqs, *, linear, comm, dtype, library=None):
             comm._attn_pipe_lane = lane
         side, ev_in, ev_out = lane
         main = torch.npu.current_stream(out.device)
-        cs = n >> 2
+        cs = (n + 3) >> 2
         chunks = []
         for k in range(4):
-            s_i, e_i = k * cs, (k + 1) * cs
+            s_i, e_i = k * cs, min(n, (k + 1) * cs)
             o_k = a.rope(out[s_i:e_i], freqs[s_i:e_i], inverse=True, library=library).flatten(1)
             res = linear('wo_b', linear('wo_a', o_k)).float()
             res.record_stream(side)

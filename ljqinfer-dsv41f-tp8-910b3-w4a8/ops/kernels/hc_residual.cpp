@@ -213,6 +213,132 @@ extern "C" int pre_hc_collapse_launch(void* stream, void* res, void* pre, void* 
 constexpr uint32_t SB = 1024;           // tokens held per tile
 constexpr float HCEPS = 1e-6f;
 
+// Four independent sums per instruction: [row, col, token]. Keep the
+// original left fold, eps last, and divide (no reciprocal approximation).
+template<bool Rows>
+__aicore__ inline void normalize8(LocalTensor<float> v, LocalTensor<float> s) {
+    constexpr int step = Rows ? 8 : 32;
+    constexpr int pitch = Rows ? 4 : 1; // 32-byte blocks
+    constexpr int next = Rows ? 1 : 4;
+    Add(s, v, v[step], uint64_t(32), uint8_t(1), BinaryRepeatParams(1,pitch,pitch,8,8,8));
+    PipeBarrier<PIPE_V>();
+    Add(s, s, v[2*step], uint64_t(32), uint8_t(1), BinaryRepeatParams(1,1,pitch,8,8,8));
+    PipeBarrier<PIPE_V>();
+    Add(s, s, v[3*step], uint64_t(32), uint8_t(1), BinaryRepeatParams(1,1,pitch,8,8,8));
+    PipeBarrier<PIPE_V>();
+    Adds(s, s, HCEPS, 32);
+    PipeBarrier<PIPE_V>();
+    Div(v, v, s, uint64_t(32), uint8_t(4), BinaryRepeatParams(pitch,pitch,1,next,next,0));
+    PipeBarrier<PIPE_V>();
+}
+// Permute 8x16 floats in UB. Generate byte offsets for both directions.
+template<int L, int R>
+__aicore__ inline void transpose8(LocalTensor<float> dst, LocalTensor<float> src,
+                                  LocalTensor<uint32_t> idx, LocalTensor<uint32_t> tmp) {
+    CreateVecIndex(idx.ReinterpretCast<int32_t>(), int32_t(0), uint32_t(128));
+    PipeBarrier<PIPE_V>();
+    ShiftRight(tmp, idx, uint32_t(R), 128);
+    PipeBarrier<PIPE_V>();
+    ShiftLeft(idx, idx, uint32_t(32-R), 128);
+    ShiftLeft(tmp, tmp, uint32_t(2), 128);
+    PipeBarrier<PIPE_V>();
+    ShiftRight(idx, idx, uint32_t(32-R-L-2), 128);
+    PipeBarrier<PIPE_V>();
+    Add(idx.ReinterpretCast<int32_t>(), idx.ReinterpretCast<int32_t>(), tmp.ReinterpretCast<int32_t>(), 128);
+    PipeBarrier<PIPE_V>();
+    Gather(dst, src, idx, uint32_t(0), uint32_t(128));
+    PipeBarrier<PIPE_V>();
+}
+
+// 128 independent 4x4 softmax outputs. Eight tokens per vector core.
+extern "C" __global__ __aicore__ void hc_balance128_kernel(GM_ADDR input, GM_ADDR output) {
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 512*sizeof(float));
+    auto x = buf.Get<float>();
+    auto v = x[128];
+    auto idx = x[256].ReinterpretCast<uint32_t>();
+    auto tmp = x[384].ReinterpretCast<uint32_t>();
+    GlobalTensor<float> in, out;
+    in.SetGlobalBuffer((__gm__ float*)input);
+    out.SetGlobalBuffer((__gm__ float*)output);
+    const uint32_t off = GetBlockIdx()*128;
+    if (off >= 2048) return;
+    DataCopy(x, in[off], 128);
+    PipeBarrier<PIPE_ALL>();
+    transpose8<4,3>(v, x, idx, tmp);
+    Adds(v, v, HCEPS, 128);
+    PipeBarrier<PIPE_V>();
+    normalize8<false>(v, x);
+    for (int i=1; i<20; ++i) {
+        normalize8<true>(v, x);
+        normalize8<false>(v, x);
+    }
+    transpose8<3,4>(x, v, idx, tmp);
+    PipeBarrier<PIPE_ALL>();
+    DataCopy(out[off], x, 128);
+}
+extern "C" int pre_hc_balance128_launch(void* stream, void* input, void* output) {
+    hc_balance128_kernel<<<8, nullptr, stream>>>((uint8_t*)input,(uint8_t*)output);
+    return 0;
+}
+
+// One tile = eight tokens. Use gather to broadcast statistic and scale;
+// keep all multiply and add roundings separate.
+extern "C" __global__ __aicore__ void hc_gate128_kernel(GM_ADDR zg, GM_ADDR statg,
+        GM_ADDR scaleg, GM_ADDR biasg, GM_ADDR preg, GM_ADDR postg, GM_ADDR comg) {
+    const int i=GetBlockIdx();
+    if (i>=16) return;
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> buf;
+    pipe.InitBuffer(buf, 1024*sizeof(float));
+    auto z=buf.Get<float>(); auto t=z[192]; auto stats=z[384];
+    auto scale=z[392]; auto bias=z[400]; auto a=z[424];
+    auto idx=z[624].ReinterpretCast<uint32_t>();
+    GlobalTensor<float> gz,gs,gk,gb,gpre,gpost,gc;
+    gz.SetGlobalBuffer((__gm__ float*)zg); gs.SetGlobalBuffer((__gm__ float*)statg);
+    gk.SetGlobalBuffer((__gm__ float*)scaleg); gb.SetGlobalBuffer((__gm__ float*)biasg);
+    gpre.SetGlobalBuffer((__gm__ float*)preg); gpost.SetGlobalBuffer((__gm__ float*)postg);
+    gc.SetGlobalBuffer((__gm__ float*)comg);
+    DataCopy(z,gz[i*192],192); DataCopy(stats,gs[8*i],8); DataCopy(bias,gb,24);
+    DataCopyPad(scale,gk,DataCopyExtParams{1,12,0,0,0},DataCopyPadExtParams<float>{false,0,0,0});
+    // Gather 24 statistics per token and split [pre:4,post:4,comb:16].
+    for(int j=0;j<8;j++) {
+        for(int k=0;k<24;k++) idx.SetValue(j*24+k,4*j);
+        for(int k=0;k<8;k++) idx.SetValue(192+(k/4)*32+j*4+k%4,4*(24*j+k));
+        for(int k=0;k<16;k++) idx.SetValue(256+j*16+k,4*(24*j+8+k));
+    }
+    PipeBarrier<PIPE_ALL>();
+    Gather(t,stats,idx,uint32_t(0),uint32_t(192)); PipeBarrier<PIPE_V>();
+    Mul(z,z,t,192); PipeBarrier<PIPE_V>();
+    Gather(a,z,idx[192],uint32_t(0),uint32_t(192)); PipeBarrier<PIPE_V>();
+    Muls(a,a,scale.GetValue(0),32);
+    Muls(a[32],a[32],scale.GetValue(1),32);
+    Muls(a[64],a[64],scale.GetValue(2),128);
+    for(int k=0;k<8;++k) {
+        t.SetValue(k,bias.GetValue(k%4));
+        t.SetValue(8+k,bias.GetValue(4+k%4));
+    }
+    PipeBarrier<PIPE_ALL>();
+    Add(a,a,t,uint64_t(32),uint8_t(1),BinaryRepeatParams(1,1,0,8,8,0));
+    Add(a[32],a[32],t[8],uint64_t(32),uint8_t(1),BinaryRepeatParams(1,1,0,8,8,0));
+    Add(a[64],a[64],bias[8],uint64_t(16),uint8_t(8),BinaryRepeatParams(1,1,1,2,2,0));
+    PipeBarrier<PIPE_V>();
+    Muls(a,a,-1.0f,64); PipeBarrier<PIPE_V>();
+    Exp(a,a,64); PipeBarrier<PIPE_V>();
+    Adds(a,a,1.0f,64); Duplicate(t,1.0f,64); PipeBarrier<PIPE_V>();
+    Div(a,t,a,64); PipeBarrier<PIPE_V>();
+    Adds(a,a,HCEPS,32); Muls(a[32],a[32],2.0f,32);
+    PipeBarrier<PIPE_ALL>();
+    DataCopy(gpre[32*i],a,32); DataCopy(gpost[32*i],a[32],32); DataCopy(gc[128*i],a[64],128);
+}
+extern "C" int pre_hc_gate128_launch(void* s,void* z,void* st,void* scale,void* bias,void* pre,void* post,void* comb) {
+    hc_gate128_kernel<<<8,nullptr,s>>>((uint8_t*)z,(uint8_t*)st,(uint8_t*)scale,(uint8_t*)bias,
+        (uint8_t*)pre,(uint8_t*)post,(uint8_t*)comb);
+    return 0;
+}
+
+
 extern "C" __global__ __aicore__ void pre_hc_sinkhorn_kernel(GM_ADDR comb_gm, uint32_t T, uint32_t iters, uint32_t bd) {
     TPipe pipe;
     TBuf<TPosition::VECCALC> bV, bS;
@@ -415,6 +541,55 @@ extern "C" void routed_combine_launch(uint32_t blocks, void* stream,
 extern "C" void routed_combine_half_launch(uint32_t blocks, void* stream,
         uint8_t* y, uint8_t* inverse, uint8_t* out, uint32_t tokens) {
     routed_combine_kernel<half, true><<<blocks,nullptr,stream>>>(y,inverse,out,tokens);
+}
+
+// For [128,D] match eager FP32 mean's reduction tree, not ReduceSum.
+// Five equal chunks fold as ((0+2)+4)+(1+3), then halve down to 64
+// lanes. Keep 1/sqrt separate: hardware Rsqrt differs in the low bits.
+template<int D, int Body>
+__aicore__ inline void rms128(GM_ADDR input, GM_ADDR weight, GM_ADDR output, float eps) {
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> bh,bx,bw,bs,br;
+    pipe.InitBuffer(bh,D*2); pipe.InitBuffer(bx,D*4);
+    pipe.InitBuffer(bw,D*4); pipe.InitBuffer(bs,D*4); pipe.InitBuffer(br,32*4);
+    auto h=bh.Get<bfloat16_t>(); auto x=bx.Get<float>();
+    auto w=bw.Get<float>(); auto a=bs.Get<float>(); auto red=br.Get<float>();
+    GlobalTensor<bfloat16_t> gx,gy; GlobalTensor<float> gw;
+    gx.SetGlobalBuffer((__gm__ bfloat16_t*)input); gy.SetGlobalBuffer((__gm__ bfloat16_t*)output);
+    gw.SetGlobalBuffer((__gm__ float*)weight);
+    DataCopy(w,gw,D); PipeBarrier<PIPE_ALL>();
+    for(int row=GetBlockIdx();row<128;row+=GetBlockNum()*2) {
+        DataCopy(h,gx[row*D],D); PipeBarrier<PIPE_ALL>();
+        Cast(x,h,RoundMode::CAST_NONE,D); PipeBarrier<PIPE_V>();
+        Mul(a,x,x,int32_t(D)); Duplicate(red,0.0f,32); PipeBarrier<PIPE_V>();
+        if constexpr(D>Body) {
+            Add(a,a,a[Body/2],int32_t(Body/2)); PipeBarrier<PIPE_V>();
+            Add(a,a,a[Body],int32_t(D-Body)); PipeBarrier<PIPE_V>();
+        }
+        for (int j=(D>Body ? Body/4 : Body/2);j>=64;j/=2) {
+            Add(a,a,a[j],int32_t(j)); PipeBarrier<PIPE_V>();
+        }
+        WholeReduceSum(red,a,int32_t(64),1,1,1,8); PipeBarrier<PIPE_V>();
+        Muls(red[8],red,1.0f/D,8); PipeBarrier<PIPE_V>();
+        Adds(red[16],red[8],eps,8); PipeBarrier<PIPE_V>();
+        Sqrt(red[24],red[16],8); Duplicate(a,1.0f,8); PipeBarrier<PIPE_V>();
+        Div(red[24],a,red[24],int32_t(8)); PipeBarrier<PIPE_ALL>();
+        Muls(x,x,red.GetValue(24),D); PipeBarrier<PIPE_V>();
+        Mul(x,x,w,int32_t(D)); PipeBarrier<PIPE_V>();
+        Cast(h,x,RoundMode::CAST_RINT,D); PipeBarrier<PIPE_ALL>();
+        DataCopy(gy[row*D],h,D); PipeBarrier<PIPE_ALL>();
+    }
+}
+extern "C" __global__ __aicore__ void pre_rms128_kernel(
+        GM_ADDR x, GM_ADDR w, GM_ADDR out, int d, float eps) {
+    if (d==5120) rms128<5120,4096>(x,w,out,eps);
+    if (d==1280) rms128<1280,1024>(x,w,out,eps);
+    if (d==512)  rms128<512,512>(x,w,out,eps);
+    if (d==128)  rms128<128,128>(x,w,out,eps);
+}
+extern "C" int pre_rms128_launch(void* s,void* x,void* w,void* y,int d,float eps) {
+    pre_rms128_kernel<<<20,nullptr,s>>>((uint8_t*)x,(uint8_t*)w,(uint8_t*)y,d,eps);
+    return 0;
 }
 
 constexpr uint32_t RMS_D=5120;

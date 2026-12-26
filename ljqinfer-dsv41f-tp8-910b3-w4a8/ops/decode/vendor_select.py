@@ -183,7 +183,7 @@ class VendorSelect:
                     raise RuntimeError(f'vendor selection HcclAllGather failed: {rc}')
             q = self.gather_q.view(self.world, batch, rows, local, self.dim)
             w = self.gather_w.view(self.world, batch, rows, local)
-            if batch >= 8:
+            if batch >= 4:
                 # Write the vendor launch layout directly, without a contiguous reshape temporary.
                 if self.ratio == 1:
                     self.pq.view(batch, rows, self.world, local, self.dim).copy_(q.permute(1, 2, 0, 3, 4))
@@ -200,7 +200,7 @@ class VendorSelect:
         else:
             self.query.copy_(iq.view(batch, rows, -1, self.dim))
             self.weight.copy_(head_weight.view(batch, rows, -1))
-        if self.ratio == 2 and (batch < 8 or self._gather is None):
+        if self.ratio == 2 and (batch < 4 or self._gather is None):
             n = rows // self.ratio
             self.pq.view(batch, self.ratio, n, self.heads, self.dim).copy_(
                 self.query.view(batch, n, self.ratio, self.heads, self.dim).transpose(1, 2))

@@ -56,11 +56,11 @@ def generate(body: dict):
             raise HTTPException(400, "invalid request: %s" % exc)
         _state["handles"][request_id] = queue.cancel_handle
 
-    def events():
+    async def events():
         complete = False
         try:
             while True:
-                event = queue.get()
+                event = await queue.get_async()
                 yield json.dumps(event, separators=(",", ":")) + "\n"
                 if event.get("type") in ("end", "error"):
                     complete = True

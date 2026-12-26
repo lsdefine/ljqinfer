@@ -31,7 +31,7 @@ DEFAULT_ENGINE_URL = "http://127.0.0.1:62001"
 API_KEY = os.environ.get("OPENAI_API_KEY", "").strip()
 MAX_OUTPUT_TOKENS = 16384
 # Public input + maximum output limit; engine retains its 1M row capacity.
-MAX_TOTAL_TOKENS = 512 * 1024
+MAX_TOTAL_TOKENS = (1 << 20) - 6  # Q6 verify headroom, as in Engine.validate_request.
 
 _state: Dict[str, Any] = {"service": None, "config": {}}
 

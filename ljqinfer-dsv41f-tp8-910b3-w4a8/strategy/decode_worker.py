@@ -16,15 +16,16 @@ from model.capacity import allocate_past
 from model.thinking import ThinkingBudget, validate_budget
 
 
-# Fixed deployment geometry: 8K chunks, 1M context, 1.5M-token physical KV pool.
+# Fixed deployment geometry: 8K chunks, 1M context, 1M-token physical KV pool.
 CACHE_ROOT = '/dev/shm/ljqinfer_dsv41f_tp8/wcache_1214_nz_v3'
 MODEL_ROOT = os.environ.get('MODEL_ROOT', '/path/to/checkpoint')
 RANKS_PER_NODE = 8          # one TP8 engine instance per host
 # Slot capacity & decode graph buckets (user-configurable up to KERNEL_MAX_BATCH).
 # Decode fast paths (attention, W13/W2 direct/padded, BF16 router, indexer)
 # activate automatically by batch-size threshold for any configured bucket.
-POOL_TOKENS, SLOTS, MAX_SEQ = 3 << 19, 8, 1 << 20  # 1,572,864 (1.50M) hot KV tokens
+POOL_TOKENS, SLOTS, MAX_SEQ = 1 << 20, 16, 1 << 20  # 1,048,576 (1M) hot KV tokens
 CHUNK, REPLAY, MAX_BATCH = 8192, 128, SLOTS
+ENCODER_ROWS = CHUNK + 256  # workspace ceiling, not the long-prompt stride
 if not (1 <= SLOTS <= KERNEL_MAX_BATCH):
     raise ValueError(f'SLOTS={SLOTS} must be in 1..{KERNEL_MAX_BATCH}')
 DECODE_BATCHES = tuple(b for b in (1, 2, 4, 8, 12, 16) if b <= SLOTS)
@@ -194,9 +195,15 @@ class Engine:
     def _prefill_spans(self, start, total):
         # The first cold-hit chunk also carries a bounded replay window.
         first = min(start + self.chunk - min(start, self.past.window), total)
-        return ((start, first),) + tuple(
+        spans = ((start, first),) + tuple(
             (offset, min(offset + self.chunk, total))
             for offset in range(first, total, self.chunk))
+        # First-span replay already uses part of the lane. Fold only the
+        # final pair, within the validated routing and workspace ceiling.
+        if (self.chunk == CHUNK and len(spans) > 1
+                and total - spans[-1][0] <= min(self.prefill_chunk, ENCODER_ROWS) - CHUNK):
+            return spans[:-2] + ((spans[-2][0], total),)
+        return spans
 
     def _cold_lookup(self, tokens):
         cache = getattr(self, 'cold', None)
@@ -335,6 +342,7 @@ class Engine:
         if self.row_cap <= 7:
             raise ValueError('no Q6 headroom')
         self.hdr = torch.zeros(HEAD + self.max_batch, dtype=torch.int64)
+        self.header_view = self.hdr.numpy()
         self.prompt_buf = torch.empty(self.row_cap, dtype=torch.int64)
         self.prefill_logits = torch.empty((1, self.compute.c['vocab_size']),
                                           dtype=torch.float32, device='cpu', pin_memory=True)
@@ -354,8 +362,10 @@ class Engine:
     def _first_token(self, output, temperature):
         # Retain finite validation; draw on device via startup-captured sampler.
         self.prefill_logits.copy_(output.logits, non_blocking=False)
+        # Check the same CPU FP32 copy without waking the intra-op pool.
         import torch
-        if not bool(torch.isfinite(self.prefill_logits).all()):
+        import numpy as np
+        if not np.isfinite(self.prefill_logits.numpy()).all():
             raise RuntimeError('non-finite prefill logits')
         return self._bound_decode(self.past).sample_prefill(
             output.logits, temperature,
@@ -552,11 +562,10 @@ class Engine:
         if op is not None:
             if self.rank != 0 or len(ids) > self.max_batch:
                 raise ValueError('rank zero publishes at most four rows')
-            self.hdr.zero_()
-            self.hdr[:HEAD] = self.hdr.new_tensor((op, arg, len(ids), temp_milli,
-                                                       thinking_budget_tokens, len(images.records) if images else 0))
-            for i, rid in enumerate(ids):
-                self.hdr[HEAD+i] = rid
+            # One CPU write, including zeroed inactive slots. Same Gloo wire format.
+            self.header_view[:] = (op, arg, len(ids), temp_milli, thinking_budget_tokens,
+                                   len(images.records) if images else 0, *ids,
+                                   *([0] * (self.max_batch - len(ids))))
         dist.broadcast(self.hdr, self.ctrl_root, group=self.ctrl)
         te = time.perf_counter()
         op, arg, n, temp_milli, budget, count = self.hdr[:HEAD].tolist()
@@ -924,7 +933,7 @@ class Engine:
                                model_prefill_seconds=max(0.0, lane.t1-t0-cold),
                                encoder_seconds=row.encoder_seconds, ced_seconds=row.ced_seconds,
                                prefill_seconds=lane.t1-t0, queue_wait_seconds=queue_seconds,
-                               chunks=(len(tokens)-row.hit+self.chunk-1)//self.chunk)
+                               chunks=len(self._prefill_spans(row.hit, len(tokens))))
                 emit({'type': 'prefill', 'metrics': metrics})
             if not lane.check_cancel():
                 lane.take([row.first], initial=True)
@@ -968,6 +977,37 @@ class ResultQueue(queue.Queue):
         self.metrics = {}
         self.request_id = request_id
         self.queue_depth_on_submit = depth
+        self._waiter = None
+
+    async def get_async(self):
+        # Single RPC consumer. Register under the queue lock to avoid lost wakeups.
+        import asyncio
+        loop = asyncio.get_running_loop()
+        with self.mutex:
+            if self._qsize():
+                return self._get()
+            if self._waiter is not None:
+                raise RuntimeError('only one async stream per result queue')
+            ready = asyncio.Event()
+            self._waiter = (loop, ready)
+        try:
+            await ready.wait()
+            return self.get_nowait()
+        finally:
+            with self.mutex:
+                self._waiter = None
+
+    def _put(self, item):
+        super()._put(item)
+        if self._waiter is not None:
+            loop, ready = self._waiter
+            self._waiter = None
+            try:
+                loop.call_soon_threadsafe(ready.set)
+            except RuntimeError:
+                if not loop.is_closed():
+                    raise
+                self.cancel_handle.cancel()
 
     def put(self, event, *args, **kwargs):
         if event.get("type") == "prefill":
@@ -1466,7 +1506,7 @@ def bootstrap():
                 if len(keys) != 1:
                     raise ValueError(f'expected one host Engram table for layer {layer}: {keys}')
                 tables[layer] = eng.host.engrams[keys[0]]
-            eng.initialize_prefill(metadata, tables, chunk=CHUNK,
+            eng.initialize_prefill(metadata, tables, chunk=ENCODER_ROWS,
                                    capacity=MAX_SEQ, group=tp)
             # The hand-off domains stand before any request arrives.
             # Building one costs seconds and its first transfer pays a link
@@ -1521,11 +1561,15 @@ def bootstrap():
                 capacity=MAX_SEQ, budget_bytes=budget_bytes,
                 batches=DECODE_BATCHES, libraries=libraries)
             eng._bound_decode(eng.past).capture()
+            # Same immutable BF16 expansion as eager W8. Bind before CED capture;
+            # the decode owner clears this dictionary only at teardown.
+            for block in eng.compute.blocks:
+                block.attention.lin.prepared = eng.decode_compute.w8_prepared
             eng.bind_scheduler(eos_id=eos, ctrl=ctrl, chunk=CHUNK)
             # All ranks execute the same local path before the command loop.
             # Capture CED and exercise a full encoder chunk with decode resident.
             # Cold cache is not bound yet, so warmup cannot publish fake entries.
-            for length in (128, CHUNK, CHUNK):
+            for length in (128, CHUNK, ENCODER_ROWS):
                 row = eng.open_row([eos] * length)
                 eng.close_row(row)
             if len(eng.past.free_slots) != SLOTS or eng.past.prefill_tails:
@@ -1538,7 +1582,14 @@ def bootstrap():
             print(f'BOOT_VISION_READY rank={rank}', flush=True)
             eng.bind_cold_cache(budget_bytes=cold_budget_bytes(), namespace=COLD_NAMESPACE)
             torch.npu.synchronize()
-            free_after, _ = torch.npu.mem_get_info()
+            free_after, visible = torch.npu.mem_get_info()
+            # Runtime kernel loading and HCCL allocate outside the torch pool.
+            # Let the allocator reclaim cached blocks before driver exhaustion.
+            headroom = 256 << 20
+            if free_after > headroom:
+                pool_limit = torch.npu.memory_reserved() + free_after - headroom
+                torch.npu.set_per_process_memory_fraction(min(1.0, pool_limit / visible))
+                print(f'RUNTIME_RESERVE rank={rank} pool_limit={pool_limit}', flush=True)
             print(f'BOOT_CAPTURED rank={rank} free={free_after} '
                   f'decode_tensor_bytes={eng.decode_compute.used_bytes}', flush=True)
             # Bounded startup readiness; no HCCL idle wait or ready-before-peers.

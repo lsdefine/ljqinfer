@@ -473,83 +473,10 @@ extern "C" int dec_gate_cast(void* stream,const void* x,void* y,uint32_t batch){
     return 0;
 }
 
-// Stable expert grouping for B*6 tokens and six choices per token.
-// IDs must be in [0,384); equal IDs retain original token/choice order.
-// Outputs: grouped BF16 rows, FP32 probabilities, original->grouped INT64
-// inverse, and 384 INT64 cumulative ends consumed by grouped GEMM.
-extern "C" __global__ __aicore__ void decode_dispatch_kernel(
-    GM_ADDR X,GM_ADDR I,GM_ADDR P,GM_ADDR Y,GM_ADDR W,GM_ADDR V,GM_ADDR E,
-    uint32_t pairs,uint32_t blocks){
-    if(GetBlockIdx()>=blocks)return;
-    constexpr int32_t D=5120,EX=384,CAP=SMALL_DISPATCH_BATCH*Q*6;
-    TPipe pipe;TBuf<TPosition::VECCALC> bi,bp,bx,be,bv,bw,bc;
-    pipe.InitBuffer(bi,((CAP*8+31)/32)*32);
-    pipe.InitBuffer(bp,((CAP*4+31)/32)*32);
-    pipe.InitBuffer(bx,D*2);pipe.InitBuffer(be,EX*8);
-    pipe.InitBuffer(bv,((CAP*8+31)/32)*32);
-    pipe.InitBuffer(bw,((CAP*4+31)/32)*32);
-    auto inverse=bv.Get<int64_t>();auto weights=bw.Get<float>();
-    pipe.InitBuffer(bc,EX*8);auto cursor=bc.Get<int64_t>();
-    auto ids=bi.Get<int64_t>();auto prob=bp.Get<float>();
-    auto x=bx.Get<bfloat16_t>();auto ends=be.Get<int64_t>();
-    GlobalTensor<int64_t> gi,gv,ge;GlobalTensor<float> gp,gw;
-    GlobalTensor<bfloat16_t> gx,gy;
-    gi.SetGlobalBuffer((__gm__ int64_t*)I);gv.SetGlobalBuffer((__gm__ int64_t*)V);
-    ge.SetGlobalBuffer((__gm__ int64_t*)E);gp.SetGlobalBuffer((__gm__ float*)P);
-    gw.SetGlobalBuffer((__gm__ float*)W);gx.SetGlobalBuffer((__gm__ bfloat16_t*)X);
-    gy.SetGlobalBuffer((__gm__ bfloat16_t*)Y);
-    DataCopyPad(ids,gi,DataCopyExtParams{1,pairs*8,0,0,0},
-                DataCopyPadExtParams<int64_t>{false,0,0,0});
-    // Only block 0 publishes metadata; other blocks need IDs only.
-    if(GetBlockIdx()==0){
-        DataCopyPad(prob,gp,DataCopyExtParams{1,pairs*4,0,0,0},
-                    DataCopyPadExtParams<float>{false,0,0,0});
-    }
-    PipeBarrier<PIPE_ALL>();
-    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
-    // Build cumulative ends, stable inverse and probability exactly once.
-    if(GetBlockIdx()==0){
-        for(int32_t e=0;e<EX;++e)ends.SetValue(e,0);
-        for(uint32_t j=0;j<pairs;++j){
-            int32_t e=int32_t(ids.GetValue(j));
-            ends.SetValue(e,ends.GetValue(e)+1);
-        }
-        int64_t total=0;
-        for(int32_t e=0;e<EX;++e){
-            cursor.SetValue(e,total);total+=ends.GetValue(e);ends.SetValue(e,total);
-        }
-        for(uint32_t j=0;j<pairs;++j){
-            int32_t e=int32_t(ids.GetValue(j));int64_t dst=cursor.GetValue(e);
-            cursor.SetValue(e,dst+1);inverse.SetValue(j,dst);
-            weights.SetValue(dst,prob.GetValue(j));
-        }
-        // Single-owner DMA avoids cross-core scalar cache-line collisions.
-        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
-        DataCopy(ge,ends,EX);
-        DataCopyPad(gv,inverse,DataCopyExtParams{1,pairs*8,0,0,0});
-        DataCopyPad(gw,weights,DataCopyExtParams{1,pairs*4,0,0,0});
-    }
-    for(uint32_t j=GetBlockIdx();j<pairs;j+=blocks){
-        uint32_t dst;
-        if(GetBlockIdx()==0){
-            dst=uint32_t(inverse.GetValue(j));
-        }else{
-            // Stable rank: smaller expert IDs, then earlier equal-ID pairs.
-            // Local IDs only: no cross-core dependency on the metadata DMA.
-            int32_t e=int32_t(ids.GetValue(j));dst=0;
-            for(uint32_t k=0;k<pairs;++k){
-                int32_t other=int32_t(ids.GetValue(k));
-                dst+=uint32_t(other<e||(other==e&&k<j));
-            }
-        }
-        DataCopy(x,gx[uint64_t(j/6)*D],D);PipeBarrier<PIPE_ALL>();
-        DataCopy(gy[uint64_t(dst)*D],x,D);PipeBarrier<PIPE_ALL>();
-    }
-}
-// For B>4, publish the stable permutation once, then scatter on the same stream.
+// For large batches, publish the stable permutation once, then scatter on the same stream.
 // One metadata lane; UB at B128 is <= 24*4608 + 2*384*8 bytes.
 __global__ __aicore__ void moe_group_large(GM_ADDR I,GM_ADDR P,GM_ADDR W,GM_ADDR V,GM_ADDR E,
-                                        uint32_t pairs,uint32_t experts){
+                                        uint32_t pairs,uint32_t experts,bool counts_only){
     if(GetBlockIdx()!=0)return;
     TPipe pipe;TBuf<TPosition::VECCALC> ib,pb,vb,wb,eb,cb;
     uint32_t np=(pairs+7)/8*8;
@@ -566,7 +493,7 @@ __global__ __aicore__ void moe_group_large(GM_ADDR I,GM_ADDR P,GM_ADDR W,GM_ADDR
     for(uint32_t e=0;e<experts;++e)ends.SetValue(e,0);
     for(uint32_t j=0;j<pairs;++j){int e=ids.GetValue(j);ends.SetValue(e,ends.GetValue(e)+1);}
     int64_t total=0;
-    for(uint32_t e=0;e<experts;++e){cursor.SetValue(e,total);total+=ends.GetValue(e);ends.SetValue(e,total);}
+    for(uint32_t e=0;e<experts;++e){cursor.SetValue(e,total);total+=ends.GetValue(e);if(!counts_only)ends.SetValue(e,total);}
     for(uint32_t j=0;j<pairs;++j){int e=ids.GetValue(j);int64_t dst=cursor.GetValue(e);
         cursor.SetValue(e,dst+1);inv.SetValue(j,dst);weight.SetValue(dst,prob.GetValue(j));}
     fence<HardEvent::S_MTE3>();DataCopy(ge,ends,experts);
@@ -582,7 +509,78 @@ __global__ __aicore__ void moe_scatter_large(GM_ADDR X,GM_ADDR V,GM_ADDR Y,uint3
     for(uint32_t j=GetBlockIdx();j<pairs;j+=blocks){uint32_t dst=inv.GetValue(j);
         DataCopy(x,gx[(j/choices)*D],D);fence<HardEvent::MTE2_MTE3>();DataCopy(gy[dst*D],x,D);fence<HardEvent::MTE3_MTE2>();}
 }
-extern "C" int dec_dispatch(void* stream,const void* x,const void* ids,
+// Stable expert grouping for B*6 tokens and six choices per token.
+// IDs must be in [0,384); equal IDs retain original token/choice order.
+// Outputs: grouped BF16 rows, FP32 probabilities, original->grouped INT64
+// inverse, and 384 INT64 counts or cumulative ends for grouped GEMM.
+// Each AIV builds the same stable permutation locally. This avoids a
+// serial histogram/scatter dependency and needs no inter-core barrier.
+template<int N> __global__ __aicore__ void moe_rank_dispatch(
+    GM_ADDR X,GM_ADDR I,GM_ADDR P,GM_ADDR Y,GM_ADDR W,GM_ADDR V,GM_ADDR E,
+    uint32_t pairs,bool counts){
+    const uint32_t lane=GetBlockIdx();
+    if(lane>=48)return;
+    constexpr int D=5120;
+    TPipe pipe;TBuf<TPosition::VECCALC> buf;
+    pipe.InitBuffer(buf, (14*N+128+D/2)*4);
+    auto a=buf.Get<float>();auto idx=a.ReinterpretCast<uint32_t>();
+    auto ids=a[N].ReinterpretCast<int64_t>();auto prob=a[3*N];auto key=a[4*N];
+    auto seq=a[5*N];auto sorted=a[6*N];auto work=a[8*N];auto temp=a[10*N];
+    auto order=a[11*N].ReinterpretCast<uint32_t>();auto dest=a[12*N].ReinterpretCast<uint32_t>();
+    auto bins=a[14*N].ReinterpretCast<int64_t>();auto inv=a[14*N+32].ReinterpretCast<int64_t>();
+    auto weight=a[14*N+64];auto x=a[14*N+128].ReinterpretCast<bfloat16_t>();
+    GlobalTensor<int64_t> gi,gv,ge;GlobalTensor<float> gp,gw;GlobalTensor<bfloat16_t> gx,gy;
+    gi.SetGlobalBuffer((__gm__ int64_t*)I);gv.SetGlobalBuffer((__gm__ int64_t*)V);
+    ge.SetGlobalBuffer((__gm__ int64_t*)E);gp.SetGlobalBuffer((__gm__ float*)P);
+    gw.SetGlobalBuffer((__gm__ float*)W);gx.SetGlobalBuffer((__gm__ bfloat16_t*)X);
+    gy.SetGlobalBuffer((__gm__ bfloat16_t*)Y);
+    DataCopy(ids,gi,pairs);
+    DataCopyPad(prob,gp,DataCopyExtParams{1,pairs*4,0,0,0},DataCopyPadExtParams<float>{false,0,0,0});
+    CreateVecIndex(idx.ReinterpretCast<int32_t>(),int32_t(0),uint32_t(N));PipeBarrier<PIPE_V>();
+    Cast(seq,idx.ReinterpretCast<int32_t>(),RoundMode::CAST_NONE,N);
+    ShiftLeft(order,idx,uint32_t(3),N);PipeBarrier<PIPE_ALL>();
+    // Valid int64 IDs fit in the low word. Negative composite keys turn
+    // descending hardware sort into ascending (expert, original position).
+    Gather(temp,ids.ReinterpretCast<float>(),order,0,pairs);PipeBarrier<PIPE_V>();
+    Duplicate(key,-1.e9f,N);Cast(work,temp.ReinterpretCast<int32_t>(),RoundMode::CAST_NONE,pairs);PipeBarrier<PIPE_V>();
+    Muls(key,work,-1024.0f,pairs);PipeBarrier<PIPE_V>();
+    Sub(key,key,seq,pairs);PipeBarrier<PIPE_V>();
+    Sort<float,true>(sorted,key,idx,work,int32_t(N/32));PipeBarrier<PIPE_V>();
+    // Sort the original indices to invert the permutation. Padded indices
+    // are all >= pairs and therefore sort behind every valid entry.
+    Adds(dest.ReinterpretCast<int32_t>(),order.ReinterpretCast<int32_t>(),int32_t(4),N);PipeBarrier<PIPE_V>();
+    Gather(temp,sorted,dest,0,N);PipeBarrier<PIPE_V>();
+    Cast(key,temp.ReinterpretCast<int32_t>(),RoundMode::CAST_NONE,N);PipeBarrier<PIPE_V>();
+    Muls(key,key,-1.0f,N);PipeBarrier<PIPE_V>();
+    Sort<float,true>(a[12*N],key,idx,work,int32_t(N/32));
+    fence<HardEvent::V_S>();
+    // Eight expert intervals per AIV. Lower bounds include repeated IDs.
+    int left=0;
+    for(int j=0;j<9;++j){
+        int lo=left,hi=pairs;float limit=-1024.0f*float(int(lane)*8+j);
+        while(lo<hi){int mid=(lo+hi)/2;if(sorted.GetValue(2*mid)>limit)lo=mid+1;else hi=mid;}
+        if(j)bins.SetValue(j-1,counts?lo-left:lo);
+        left=lo;
+    }
+    fence<HardEvent::S_MTE3>();DataCopy(ge[lane*8],bins,8);
+    for(uint32_t off=lane*8;off<pairs;off+=48*8){
+        uint32_t n=min(8u,pairs-off);
+        for(uint32_t j=0;j<n;++j){
+            inv.SetValue(j,dest.GetValue((off+j)*2+1));
+            weight.SetValue(j,prob.GetValue(sorted.ReinterpretCast<uint32_t>().GetValue((off+j)*2+1)));
+        }
+        fence<HardEvent::S_MTE3>();DataCopy(gv[off],inv,n);
+        DataCopyPad(gw[off],weight,DataCopyExtParams{1,n*4,0,0,0});
+        fence<HardEvent::MTE3_S>();
+    }
+    for(uint32_t j=lane;j<pairs;j+=48){
+        auto src=sorted.ReinterpretCast<uint32_t>().GetValue(j*2+1);
+        DataCopy(x,gx[(src/6)*D],D);fence<HardEvent::MTE2_MTE3>();
+        DataCopy(gy[j*D],x,D);fence<HardEvent::MTE3_MTE2>();
+    }
+}
+
+static int dispatch_impl(bool counts_only,void* stream,const void* x,const void* ids,
     const void* probability,void* rows,void* sorted_probability,void* inverse,
     void* ends,uint32_t batch){
     if(!stream||!batch||batch>MAX_ROW_BATCH)return -1;
@@ -593,14 +591,37 @@ extern "C" int dec_dispatch(void* stream,const void* x,const void* ids,
     for(int i=3;i<7;++i)for(int j=0;j<i;++j)
         if(overlap(ptrs[i],sizes[i],ptrs[j],sizes[j]))return -1;
     uint32_t blocks=blocks_for(uint32_t(pairs));
-    if(batch>SMALL_DISPATCH_BATCH){
-        moe_group_large<<<1,nullptr,stream>>>((uint8_t*)ids,(uint8_t*)probability,(uint8_t*)sorted_probability,
-            (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),384);
-        moe_scatter_large<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)inverse,(uint8_t*)rows,uint32_t(pairs),6,blocks);return 0;
+    if(pairs<=64){
+        moe_rank_dispatch<64><<<48,nullptr,stream>>>((uint8_t*)x,(uint8_t*)ids,(uint8_t*)probability,
+            (uint8_t*)rows,(uint8_t*)sorted_probability,(uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),counts_only);
+        return 0;
     }
-    decode_dispatch_kernel<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)ids,
-        (uint8_t*)probability,(uint8_t*)rows,(uint8_t*)sorted_probability,
-        (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),blocks);return 0;
+    if(pairs<=256){
+        moe_rank_dispatch<256><<<48,nullptr,stream>>>((uint8_t*)x,(uint8_t*)ids,(uint8_t*)probability,
+            (uint8_t*)rows,(uint8_t*)sorted_probability,(uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),counts_only);
+        return 0;
+    }
+    if(pairs<=512){
+        moe_rank_dispatch<512><<<48,nullptr,stream>>>((uint8_t*)x,(uint8_t*)ids,(uint8_t*)probability,
+            (uint8_t*)rows,(uint8_t*)sorted_probability,(uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),counts_only);
+        return 0;
+    }
+    moe_group_large<<<1,nullptr,stream>>>((uint8_t*)ids,(uint8_t*)probability,(uint8_t*)sorted_probability,
+        (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),384,counts_only);
+    moe_scatter_large<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)inverse,(uint8_t*)rows,uint32_t(pairs),6,blocks);
+    return 0;
+}
+
+extern "C" int dec_dispatch(void* stream,const void* x,const void* ids,
+    const void* probability,void* rows,void* sorted_probability,void* inverse,
+    void* ends,uint32_t batch){
+    return dispatch_impl(false,stream,x,ids,probability,rows,sorted_probability,inverse,ends,batch);
+}
+// Direct W13/W2 both consume the same per-expert histogram, not prefix sums.
+extern "C" int dec_dispatch_counts(void* stream,const void* x,const void* ids,
+    const void* probability,void* rows,void* sorted_probability,void* inverse,
+    void* counts,uint32_t batch){
+    return dispatch_impl(true,stream,x,ids,probability,rows,sorted_probability,inverse,counts,batch);
 }
 
 // Grouped expert activation: FP16 [B*36,576], FP32 probability[B*36]
@@ -708,7 +729,7 @@ extern "C" int dec_routed_combine(void* stream,const void* values,const void* in
     uint64_t tokens=uint64_t(batch)*Q;
     if(overlap(out,tokens*5120*4,values,tokens*6*5120*2)||
        overlap(out,tokens*5120*4,inverse,tokens*6*8))return -1;
-    uint32_t blocks=blocks_for(uint32_t(tokens*2));
+    uint32_t blocks=tokens*2<48?uint32_t(tokens*2):48;
     decode_routed_combine_kernel<<<blocks,nullptr,stream>>>((uint8_t*)values,
         (uint8_t*)inverse,(uint8_t*)out,uint32_t(tokens),blocks);return 0;
 }
@@ -996,7 +1017,7 @@ extern "C" int dec_ds_dispatch(void* stream,const void* x,const void* ids,
     uint32_t blocks=blocks_for(uint32_t(pairs));
     if(batch>SMALL_DISPATCH_BATCH){
         moe_group_large<<<1,nullptr,stream>>>((uint8_t*)ids,(uint8_t*)probability,(uint8_t*)sorted_probability,
-            (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),128);
+            (uint8_t*)inverse,(uint8_t*)ends,uint32_t(pairs),128,false);
         moe_scatter_large<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)inverse,(uint8_t*)rows,uint32_t(pairs),3,blocks);return 0;
     }
     ds_dispatch_kernel<<<blocks,nullptr,stream>>>((uint8_t*)x,(uint8_t*)ids,
@@ -1505,6 +1526,11 @@ extern "C" __global__ __aicore__ void decode_hc_scale_gates_kernel(
     DataCopyPad(sc,gs,DataCopyExtParams{1,12,0,0,0},DataCopyPadExtParams<float>{false,0,0,0});
     SetFlag<HardEvent::MTE2_S>(EVENT_ID0);WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
     float scales[3];for(int i=0;i<3;++i)scales[i]=sc.GetValue(i);
+    TBuf<TPosition::VECCALC> offsets;
+    pipe.InitBuffer(offsets,128);
+    auto broadcast=offsets.Get<uint32_t>();
+    for(int i=0;i<32;++i)broadcast.SetValue(i,(i/8)*4);
+    fence<HardEvent::S_V>();
     for(uint32_t row=GetBlockIdx();row<rows;row+=blocks){
         DataCopy(z,gz[uint64_t(row)*24],int32_t(24));
         DataCopyPad(stat,gst[row],DataCopyExtParams{1,4,0,0,0},DataCopyPadExtParams<float>{false,0,0,0});
@@ -1540,18 +1566,12 @@ extern "C" __global__ __aicore__ void decode_hc_scale_gates_kernel(
         // Initial column norm, then (row,column) iters-1 times.
         for(uint32_t it=0;it<iters;++it){
             if(it){
-                // Independent rows retain the exact original ReduceSum(8) tree.
-                // Complete reductions before reusing tmp for the four denominators.
-                for(int i=0;i<4;++i){
-                    ReduceSum(red[i*8],v[i*8],tmp,int32_t(8));PipeBarrier<PIPE_V>();
-                }
-                SetFlag<HardEvent::V_S>(EVENT_ID0);WaitFlag<HardEvent::V_S>(EVENT_ID0);
-                for(int i=0;i<4;++i){
-                    float sum=red.GetValue(i*8)+eps;Duplicate(tmp[i*8],sum,int32_t(8));
-                }
-                PipeBarrier<PIPE_V>();
-                for(int i=0;i<4;++i)Div(v[i*8],v[i*8],tmp[i*8],int32_t(8));
-                PipeBarrier<PIPE_V>();
+                // Each padded row is one 32-byte block. Replicate its sum
+                // in vector registers instead of round-tripping via scalar.
+                BlockReduceSum(red,v,1,32,1,1,4);PipeBarrier<PIPE_V>();
+                Gather(tmp,red,broadcast,0,32);PipeBarrier<PIPE_V>();
+                Adds(tmp,tmp,eps,32);PipeBarrier<PIPE_V>();
+                Div(v,v,tmp,32);PipeBarrier<PIPE_V>();
             }
             Add(tmp,v,v[8],int32_t(8));PipeBarrier<PIPE_V>();
             Add(tmp,tmp,v[16],int32_t(8));PipeBarrier<PIPE_V>();
@@ -1576,7 +1596,8 @@ extern "C" int dec_hc_scale_gates(void* stream,void* z,void* stats,void* scale,v
     for(int i=0;i<7;++i)if(!aligned(ptrs[i]))return -1;
     for(int i=0;i<7;++i)for(int j=0;j<i;++j)
         if((i>=4||j==0)&&overlap(ptrs[i],sizes[i],ptrs[j],sizes[j]))return -1;
-    uint32_t blocks=blocks_for(uint32_t(rows));
+    // B8 Q6 fits in one wave on 910B2 (48 AIVs).
+    uint32_t blocks=rows<48?uint32_t(rows):48;
     decode_hc_scale_gates_kernel<<<blocks,nullptr,stream>>>((uint8_t*)z,(uint8_t*)stats,
         (uint8_t*)scale,(uint8_t*)base,(uint8_t*)pre,(uint8_t*)post,(uint8_t*)comb,
         uint32_t(rows),iters,eps,blocks);

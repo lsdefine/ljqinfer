@@ -45,6 +45,7 @@ def main():
     else:
         raise AssertionError('KV budget was not enforced before command')
     adopt = Engine.__new__(Engine)
+    adopt.inflight = {}
     adopt.rows, adopt.failed, adopt.row_cap = {}, None, 1024*1024
     adopt.past = SimpleNamespace(page_tokens=16,
                                  pt=SimpleNamespace(n_pages=16, n_slots=2))

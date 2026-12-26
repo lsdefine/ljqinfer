@@ -155,18 +155,33 @@ class WindowPast:
             return self.main_kv[slot, :0]
         return self.main_kv[slot].index_select(0, self.rows(t0, t1))
 
+    def _segments(self, slot, pos, n):
+        # Ordered borrowed spans, at most one wrap.
+        assert 0 <= n <= self.ring
+        bank = self.main_kv[slot, self.pad:]
+        begin = pos % self.ring
+        first = min(n, self.ring - begin)
+        if first == n:
+            return (bank[begin:begin+n],)
+        return bank[begin:], bank[:n-first]
+
+    def append_context(self, slot, start, history, kv):
+        # Materialize before write() can overwrite the borrowed ring rows.
+        n = min(history, max(0, start))
+        pieces = self._segments(slot, start-n, n)
+        if n < history:
+            pieces = (self.main_kv.new_zeros((history-n, self.main_kv.size(-1))), *pieces)
+        return torch.cat((*pieces, kv))
+
     def write(self, slot: int, pos: int, value: torch.Tensor) -> None:
-        n = value.size(0)
-        # Persist only the final window after a chunk. Attention inside that
-        # chunk must consume forward-local KV before this commit, not the ring.
-        if n > self.ring:
-            pos += n - self.ring
-            value = value[-self.ring:]
-            n = self.ring
+        # Only the tail survives. Copy contiguous runs instead of launching
+        # arange, remainder, add and index_copy for every eager layer.
+        n = min(value.size(0), self.ring)
         if n:
-            self.main_kv[slot].index_copy_(
-                0, self.rows(pos, pos + n),
-                value.to(device=self.device, dtype=self.main_kv.dtype))
+            offset = value.size(0) - n
+            for dst in self._segments(slot, pos+offset, n):
+                dst.copy_(value[offset:offset+len(dst)])
+                offset += len(dst)
 
     def export_tail(self, slot: int, pos: int) -> Dict[str, torch.Tensor]:
         n = min(pos, WINDOW_TOKENS)

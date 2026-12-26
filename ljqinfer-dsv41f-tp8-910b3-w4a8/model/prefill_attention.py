@@ -12,9 +12,14 @@ class AttentionState:
         self.append_start = past.pos[slot] if phase == 'encoder_resume' else start
         self.banks, self.selections, self.candidates = {}, {}, None
         self.freqs = {}
+        self._positions = None
+        self._meta = {}
+        self._lengths = {}
 
     def positions(self, device):
-        return torch.arange(self.start, self.end, dtype=torch.int64, device=device)
+        if self._positions is None:
+            self._positions = torch.arange(self.start, self.end, dtype=torch.int64, device=device)
+        return self._positions
 
     def bank(self, layer):
         source = self.past.sources[layer]
@@ -44,23 +49,28 @@ class AttentionState:
         view, window = past.views[layer], past.windows[layer]
         pos = self.positions(q.device)
         history = 127 if self.phase == 'encoder_append' else 0
-        if history:
-            old = torch.arange(self.start-history, self.start, device=q.device)
-            prior = window.gather(slot, old).clone()
-            prior.masked_fill_((old < 0)[:, None], 0)
-            local = torch.cat((prior, kv))
-        else:
-            local = kv
+        local = window.append_context(slot, self.start, history, kv) if history else kv
         count = self.end // view.ratio if view.ratio else 0
         # sparse_meta = logical start represented by local[0], valid bank rows.
-        meta = torch.tensor([self.start-history, count], dtype=torch.int64, device=q.device)
+        # Immutable per encoder call. All layers see the same position range.
+        # At full chunk size keep the layer boundary: unbounded eager
+        # run-ahead can exhaust the allocator headroom after graph capture.
+        # Keep short cold chunks asynchronous. On replay, bank reads can
+        # dominate even when only a small suffix is being appended.
+        paced = len(q) > 2048 or (self.start > 0 and len(q) >= 1024)
+        if len(q) > 4096 or (paced and layer % 2 == 0):
+            torch.npu.current_stream(q.device).synchronize()
+        if count not in self._meta:
+            self._meta[count] = torch.tensor([self.start-history, count], dtype=torch.int64, device=q.device)
+        meta = self._meta[count]
         if view.mode == 'swa':
             bank, selected = None, None
         else:
             bank, index = self.bank(view.kv_source_layer)
             if view.mode != 'reuse':
-                valid = torch.tensor([count], device=q.device, dtype=torch.int64)
-                kwargs = dict(ratio=view.ratio, total_heads=total_heads,
+                valid = meta[1:]
+                kwargs = dict(ratio=view.ratio, total_heads=total_heads, start=self.start,
+                              lengths=self._lengths,
                               parallel=parallel, library=self.library, workspace=self.index_workspace)
                 if self.phase == 'ced' and view.mode == 'full':
                     self.candidates, selected = index_select(

@@ -6,21 +6,39 @@ import torch.nn.functional as F
 from .native import ops as native
 
 
+def tp_rows(x, parallel):
+    """Equal all-gather widths for row-local gates, not for attention/KV.
+
+    Strip padding before using the metadata, especially MoE dispatch.
+    """
+    share = (len(x) + parallel.world - 1) // parallel.world
+    local = x[parallel.rank * share:(parallel.rank + 1) * share]
+    if len(local) < share:
+        local = torch.cat((local, x.new_zeros((share-len(local), *x.shape[1:]))))
+    return local
+
+
 def _cast_w(w, dtype):
     return w if w.dtype == dtype else w.to(dtype)
 
 
 def rms(x, weight=None, eps=1e-06):
     """RMSNorm accumulated in FP32 with a single rounding on store."""
+    if (weight is not None and x.ndim == 2 and x.shape[0] == 128
+            and x.shape[1] in (5120, 1280, 512, 128) and weight.shape == x.shape[1:]
+            and x.dtype == torch.bfloat16 and x.device.type == 'npu'):
+        return native.rms128(x, weight.float(), eps)
     # Only owned temporaries are mutated; FP32 inputs may alias .float().
-    y = x.float()
     guarded = (weight is not None and x.ndim == 2
                and x.shape[0] in (4096, 8192) and x.dtype == torch.bfloat16
                and x.device.type == 'npu')
     # Fuse only wide residual rows; narrow projections retain reduction order.
     if guarded and x.shape[1] == 5120:
         import torch_npu
-        return torch_npu.npu_rms_norm(y, weight.float(), epsilon=eps)[0].to(x.dtype)
+        # BF16 input + FP32 gamma keeps FP32 accumulation without staging
+        # both input and output through full-size FP32 tensors on 910B2.
+        return torch_npu.npu_rms_norm(x, weight.float(), epsilon=eps)[0]
+    y = x.float()
     variance = y.square().mean(-1, keepdim=True)
     variance.add_(eps).rsqrt_()
     out = y.mul_(variance) if guarded else y * variance
@@ -46,6 +64,19 @@ def mixes(x, fn, scale, base, *, norm_eps=1e-06, hc_eps=1e-06, iters=20):
     t, h, d = x.shape
     flat, stats = native.hc_cast_stats(x, norm_eps)
     z = flat @ fn.t()
+    # Preserve the original projection and ACL softmax reduction order.
+    if 0 < t <= 128 and h == 4 and iters == 20 and hc_eps == 1e-6 and x.device.type == 'npu':
+        # Only pad row-local gates after the projection. Keep matmul, KV and
+        # every downstream consumer at the true append length.
+        if t < 128:
+            pad = (0, 0, 0, 128 - t)
+            z = torch.nn.functional.pad(z, pad)
+            stats = torch.nn.functional.pad(stats, pad)
+        pre, post, logits = native.hc_gates128(z, stats, scale, base)
+        comb = native.hc_balance128(logits.softmax(-1))
+        if t < 128:
+            return pre[:t], post[:t], comb[:t]
+        return pre, post, comb
     z.mul_(stats)
     pre = z[:, :h] * scale[0]
     pre.add_(base[:h]).sigmoid_().add_(hc_eps)

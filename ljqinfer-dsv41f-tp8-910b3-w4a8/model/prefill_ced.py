@@ -1,6 +1,6 @@
 """CED128 paged graph: fixed buffers, dynamic device position and slot.
 
-Sequential per-layer captures share a pool; encoder remains eager.
+Index-group captures share a pool; encoder remains eager.
 Past owns paged history; graph buffers hold only bounded CED working state.
 """
 import torch
@@ -47,11 +47,19 @@ class CEDState(AttentionState):
             ids = a.native.paged_index(query.contiguous(), index.data.view(-1, 1024, 1, iq.shape[-1]),
                                        weight.contiguous(), self.query_length,
                                        self.valid.to(torch.int32), table, topk)
-            self.selections[view.index_source_layer] = ids.reshape(128, topk)
-        selected = self.selections[view.index_source_layer]
-        bank = source.ckv_pool
-        packed, indices, missing = pack(kv, bank.data, bank.pt.table, self.sid,
-                                       selected, self.pos, self.meta[:1], self.valid)
+            # Four consecutive layers share the same selected global rows.
+            # The next group repacks using the replayed page table and slot.
+            bank = source.ckv_pool
+            self.group = (view.kv_source_layer, view.index_source_layer)
+            self.packed = pack(kv, bank.data, bank.pt.table, self.sid,
+                               ids.reshape(128, topk), self.pos, self.meta[:1], self.valid)
+        else:
+            if self.group != (view.kv_source_layer, view.index_source_layer):
+                raise ValueError('CED reuse crossed a KV or index group')
+            # Only local KV changes. Same-stream attention consumes the old
+            # rows before the next overwrite.
+            self.packed[0][0, :len(kv), 0].copy_(kv)
+        packed, indices, missing = self.packed
         out, mx, sm = a.native.flash_sparse(q, packed, indices)
         out = a.native.joint_correct(out, mx, sm, missing, sink, indices.shape[-1])
         window = self.past.windows[layer]
@@ -100,7 +108,7 @@ class CEDGraph:
 
     def compute(self):
         m, s = (self.model, self.state)
-        s.selections = {}
+        s.group = s.packed = None
         s.freqs = {True: s.rotary}
         h, pre = (self.h.clone(), self.pre.clone())
         features = []
@@ -118,7 +126,7 @@ class CEDGraph:
         self.compute()
         torch.npu.synchronize()
         m, s = (self.model, self.state)
-        s.selections = {}
+        s.group = s.packed = None
         s.freqs = {}
         self.stream = torch.npu.Stream()
         self.graph = GraphSequence()
@@ -126,17 +134,22 @@ class CEDGraph:
         self.features = []
         pool = torch.npu.graph_pool_handle()
         h, pre = (self.h, self.pre)
-        for start in range(0, len(m.decoder), 1):
+        starts = [i for i, block in enumerate(m.decoder)
+                  if m.past.views[block.layer].mode != 'reuse']
+        if not starts or starts[0] != 0:
+            raise ValueError('CED must begin at an index source')
+        for start, stop in zip(starts, starts[1:] + [len(m.decoder)]):
             graph = torch.npu.NPUGraph()
             self.graph.graphs.append(graph)
             with torch.npu.graph(graph, stream=self.stream, pool=pool):
                 if start == 0:
                     s.freqs = {True: s.rotary}
                     h, pre = (h.clone(), pre.clone())
-                for block in m.decoder[start:start + 1]:
+                for block in m.decoder[start:stop]:
                     if block.layer in (37, 38, 39):
                         self.features.append(h.mean(dim=1))
                     h, pre = block(h, pre, s)
+            s.group = s.packed = None
             self.boundaries.append((h, pre))
             torch.npu.synchronize()
         graph = torch.npu.NPUGraph()

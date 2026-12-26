@@ -7,6 +7,7 @@ resources. See engram_resource_specs and NativeEngram for build/lifetime ABI.
 """
 from ops.limits import KERNEL_MAX_BATCH
 import ctypes as C
+import numpy as np
 from ops.queued import queued
 
 # Must match the compiled ops/decode/norm.cpp capacity ABI. B8 needs a rebuild.
@@ -72,17 +73,19 @@ class DecodeHash:
         if any(type(t) is not int or not 0 <= t < len(self.token_map) for t in raw):
             raise ValueError('token outside hash vocabulary')
         li = self.layers.index(layer)
-        source = tuple(self.token_map[t] for t in raw)
+        # Roll the preceding three mapped IDs, oldest to newest.
+        mapped = self.token_map
+        a, b, c = (self.pad_id,) * (3-len(history_tokens)) + tuple(mapped[t] for t in history_tokens)
+        m0, m1, m2, m3 = self.multipliers[li]
+        (g0,p0,o0), (g1,p1,o1), (g2,p2,o2) = self.rank_columns[li][rank]
         result = []
-        for q in range(Q):
-            pos = len(history_tokens) + q
-            products = tuple((source[pos - shift] if pos >= shift else self.pad_id) * m
-                             for shift, m in enumerate(self.multipliers[li]))
-            x2 = products[0] ^ products[1]
-            x3 = x2 ^ products[2]
-            rolling = (x2, x3, x3 ^ products[3])
-            result.append(tuple(rolling[group] % prime + offset
-                                for group,prime,offset in self.rank_columns[li][rank]))
+        for token in tokens:
+            d = mapped[token]
+            x2 = d*m0 ^ c*m1
+            x3 = x2 ^ b*m2
+            rolling = (x2, x3, x3 ^ a*m3)
+            result.append((rolling[g0] % p0 + o0, rolling[g1] % p1 + o1, rolling[g2] % p2 + o2))
+            a, b, c = b, c, d
         return tuple(result)
 
 
@@ -106,23 +109,40 @@ class RawRows:
         self.weight, self.scale = weight.data_ptr(), scale.data_ptr()
         self.count = expected_rows
 
-    def copy(self, rows, destination, capacity):
+    def bind(self, destination, capacity, nrows):
+        # Borrow storage only; caller retains the pinned allocation until drain.
+        if type(nrows) is not int or not 0 < nrows <= MAX_BATCH*Q*3 or nrows % (Q*3):
+            raise ValueError('invalid fixed gather width')
+        if (type(destination) is not int or destination <= 0
+                or type(capacity) is not int or capacity < nrows*288):
+            raise ValueError('invalid pinned row destination/capacity')
+        if any(destination < src+size and src < destination+nrows*288
+               for src,size in ((self.weight,self.count*256), (self.scale,self.count*32))):
+            raise ValueError('gather destination aliases canonical host storage')
+
+        def view(ptr, count, width):
+            buf = (C.c_ubyte * (count*width)).from_address(ptr)
+            return np.frombuffer(buf, dtype=np.uint8).reshape(count, width)
+
+        self.weights = view(self.weight, self.count, 256)
+        self.scales = view(self.scale, self.count, 32)
+        self.dst_weights = view(destination, nrows, 256)
+        self.dst_scales = view(destination + nrows*256, nrows, 32)
+        self.indices = np.empty(nrows, dtype=np.intp)
+
+    def copy(self, rows):
         ids = tuple(i for request in rows for position in request for i in position)
         if not rows or any(len(request) != Q or any(len(pos) != 3 for pos in request)
                            for request in rows):
             raise ValueError('raw gather requires Bx6x3 hash IDs')
         if any(type(i) is not int or not 0 <= i < self.count for i in ids):
             raise ValueError('hash row outside canonical table')
-        if (type(destination) is not int or destination <= 0
-                or type(capacity) is not int or capacity < len(ids)*288):
-            raise ValueError('invalid pinned row destination/capacity')
-        if any(destination < src+size and src < destination+len(ids)*288
-               for src,size in ((self.weight,self.count*256), (self.scale,self.count*32))):
-            raise ValueError('gather destination aliases canonical host storage')
-        scales = destination + len(ids) * 256
-        for j, row in enumerate(ids):
-            C.memmove(destination + j * 256, self.weight + row * 256, 256)
-            C.memmove(scales + j * 32, self.scale + row * 32, 32)
+        if len(ids) != self.indices.size:
+            raise ValueError('gather width differs from bound destination')
+        self.indices[:] = ids
+        # Bounds checked above. Unlike mode=raise, clip writes directly to out.
+        self.weights.take(self.indices, axis=0, out=self.dst_weights, mode='clip')
+        self.scales.take(self.indices, axis=0, out=self.dst_scales, mode='clip')
         return len(ids)
 
 
@@ -276,6 +296,7 @@ class NativeEngram:
             _check(self._malloc(C.byref(self.host), self.raw_bytes), 'Engram pinned allocation')
             if not self.host.value:
                 raise RuntimeError('Engram pinned allocator returned null')
+            self.raw.bind(self.host.value, self.raw_bytes, self.nrows)
         except BaseException:
             self.close()
             raise
@@ -300,7 +321,7 @@ class NativeEngram:
             raise RuntimeError('drain Engram before preparing another window')
         if len(hashes) != self.batch:
             raise ValueError('Engram hashes must cover the fixed batch')
-        self.raw.copy(hashes, self.host.value, self.raw_bytes)
+        self.raw.copy(hashes)
         self.state = 'prepared'
 
     def _current_stream(self):
@@ -378,6 +399,7 @@ class NativeEngram:
             plan.close()
         self.operators.clear()
         if self.host.value:
+            self.raw = None  # Drop borrowed views before freeing the pinned buffer.
             _check(self._free(self.host), 'Engram pinned free')
             self.host = C.c_void_p()
         self.closed = True

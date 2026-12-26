@@ -7438,3 +7438,372 @@ OPEN exchange. Keep existing model paths outside this commit. Verified
 nine live image prompts per A2 host: warm 2294/2295, changed image
 2064/2295, two images 2788/2789; red/blue and replacement answers correct.
 ```
+
+---
+
+```text
+Baseline: deployed TP8 B16 engine with 1M hot KV and 1M context
+
+SMS reference: four nodes, 4411 in / 10 out, 3423252 total TPM at c50; 7174/7174 successes across eight concurrency levels.
+```
+
+---
+
+```text
+Fork 9816d56 for general TP8 B16 on 001/002 with 1214 NZ and 1M KV
+
+Keep the pre-packing engine and share the existing 1214 weights. Raise the HTTP total from 512K to 1048570 (1M less Q6). Isolate logs and PID handling and refuse conflicting launches. Initialize inflight in the CPU admission fixture.
+
+Both hosts: 83 asset hashes, busy guard, NZ and tokenizer, temperature, HTTP guards and 600K admission passed. Synthetic 1047546 input + 1024 accepted and +1025 rejected. Live NPU validation pending; Exact23 not interrupted.
+```
+
+---
+
+```text
+Serve deepseek-flash-hh from the 1M TP8 general stack
+
+Use local HH weights, tokenizer, isolated tmpfs NZ and cold namespace. Require a prepared cache before launch. Tested request guard suite and Python/shell syntax on 001/002.
+```
+
+---
+
+```text
+Align TP8 910B2 instance and model directories with ljqinfer release naming
+
+Use the 1214 HH W4A8 directory for tokenizer and vision; retain API model ID and tmpfs cache. Verified request guards, all eight capture ranks and both chat APIs.
+```
+
+---
+
+```text
+perf(decode): batch Engram CPU gathers into prebound TP8 staging buffers
+
+Roll the mapped Q6 history, precompute rank column metadata and replace
+per-row ctypes copies with two bounded NumPy takes. Keep the original
+pinned buffer layout, stream gates, vocab checks, slot and KV budgets.
+CPU optimization checkpoint, not a whole-engine throughput win.
+
+001 910B2 TP8 1214 HH NZ 16 slots / 1M pool, vs 2f51315. Under engine env:
+python3 -m scripts.test_decode_engram_host (CPU oracle + guards) passed;
+lifecycle 200/200 with ops.limits imported before test mocks ops (also
+required on baseline). $WORKSPACE/opt001/leaf.py ABBA x4, 64 cases
+per block, 320 exact hashes + bytes. B4 294.67 -> 80.21, B8 580.27 ->
+151.22 us/layer synthetic CPU hash + copy; overlaps graph execution.
+
+Local 62001 from $WORKSPACE/opt001: python3 bench.py NAME $(<cases)
+with fresh engine, cold 8192 then prefix +64, greedy, 48 warm B1/4/8,
+192 measured (1 group B1, 2 each B4..8); compare.py base test. 75/75
+output digests equal including warmups. Request median model_step_host_ms
+B1/4/5/6/7/8: 29.586/46.639/52.799/56.483/62.109/62.558 ->
+29.462/46.864/53.486/58.599/61.971/62.045. Dynamic batch mix differs,
+especially B6. Median decode TPS B4 93.92 -> 95.49, B8 60.98 -> 59.76;
+B8 prefill stalls ~1.16-1.18 s per request in new runs. Cold 8K encoder/
+CED/total ms 790.51/78.52/939.25 -> 787.80/78.80/974.73 (one each).
+Captured decode bytes 5258762188 unchanged; min reported free 2670772224.
+Chat template copy test B4/B8 x2 passed 24/24. Random mixed ID greedy
+outputs not deterministic even on baseline (3/12 repeat, new 2/12);
+not claiming end-to-end parity there. No 64K+, vision or soak validation.
+```
+
+---
+
+```text
+perf(tp8): reuse chunk metadata and ring runs; extend direct routed inputs to B4
+
+Use host start, per-call position/extent tensors and eager KV slices.
+Retain a >2048 stream fence after unconstrained 8K queueing regressed.
+W13 direct quant and W2 zero-padded producer at B4..7 use the B8 path.
+Keep GMM count ABI (cumulative ends fault on this NZ stack).
+
+001 HH 910B2 TP8 vs b280167, $WORKSPACE/kpi001:
+python3 check.py before dec2 after fresh boots with bench.py. Greedy
+69 requests / 7184 tokens exact. CPU window 1377 cases, leaf2.py
+with current W4 vs oldw4.py 42 exact comparisons (leaf3.log).
+5 medians: cold 2K/8K TPS 3809/9300 -> 4133/9696; engine TTFT
+548/894 -> 505/858 ms. Hit 8K+512 TTFT 369 -> 347 ms. Hit encoder
+time alone regressed; total includes cache. Dynamic B4/8 x3, host
+46.945/60.718 -> 46.497/62.533 ms, wall incl stalls 63.336/97.120
+-> 61.071/94.430. No B8 model gain; B8 decode path unchanged.
+No broad QA, vision or maximum context validation.
+```
+
+---
+
+```text
+perf(decode): share routed expert counts between direct TP8 W13 and W2
+
+Use dispatch histogram directly for B4+ target GMM instead of publishing
+cumulative ends and converting to counts twice. Keep legacy/draft paths.
+Build via bash ops/decode/build.sh ops/decode/norm.cpp $WORKSPACE/kpi001/counts.so
+on 001; install as ops/decode/libdecode_norm.so. Refresh only its digest.
+
+001 $WORKSPACE/kpi001: dispatch_test.py 21/21, leaf4.py 42/42.
+After warmup, bench.py dec3; check.py dec2 dec3 and check.py before dec3:
+69/69 streams, 7184 output IDs identical. B4/B8 three dynamic waves each,
+192 output tokens/request. Median host step 46.497/62.533 -> 46.106/60.651
+ms vs parent; wall incl prefill stalls 61.071/94.430 -> 60.215/93.580.
+B8 host vs b280167 (60.718 ms) essentially flat. Cold 2K/8K 4161/9672
+tok/s, TTFT 502/860 ms (5 samples each). steady.py steady 15000: 768
+output tokens x 2 waves each; host 45.58-45.90/62.09-62.38 ms.
+Not a fixed batch test; no long-output baseline, full QA or vision test.
+```
+
+---
+
+```text
+perf(prefill): borrow immutable W8 expansions and gather route metadata once
+
+Use the same BF16 projection cache before CED capture. Pack route weights
+and bitcast expert IDs in one FP32 AllGather. No change to decode graph.
+001 sib1 vs dec3: exact IDs in 69 requests (7184 tokens), hit 8k+2/64/512
+TTFT 315/317/342 -> 291/300/313ms; cold 8k ~flat. Dynamic B4 TTFT +3.2%,
+B8 TTFT -6.6%; B8 host +4.9% in this run. No decode gain claimed.
+```
+
+---
+
+```text
+perf(tp8): dispatch prequantized rows with routing_v2 and write B4 index layout directly
+
+Retain dynamic_quant to avoid BF16 fused mode drift. Restrict to E384 top6 D5120, 1..8192 rows. Leaf comparisons 28/28 with uniform and skewed routing. 001 TP8 sib2 matches dec3 7184 output IDs, hit +64 prefill 303.52 ->267.25 ms and B4 host 46.106 ->45.745. B8 host 63.26 vs 60.65 ms baseline (63.63 parent); no B8 decode change here.
+```
+
+---
+
+```text
+fix(tp8): budget NPU runtime headroom and avoid 2K W2 BF16 scratch
+
+After graph capture limit pool growth to leave 256 MiB per rank for
+non-pool allocations. A mixed bench, steady decode and chat replay had
+failed with rank4 OOM. 768 MiB caused severe 2K latency spikes. Use the
+rounding-preserving half combine from 2048 rows to skip 120 MiB at 2K.
+
+001 guard3 vs 4120969: 69 requests, 7184 generated IDs identical;
+steady B4/B8 768-token runs and 30 chat checks including 19.9K retrieval
+completed. Warm +64 TTFT 317 -> 278 ms; cold 2K 502 -> 526 ms and
+B8 host step 60.65 -> 61.94 ms. Not a universal speedup.
+```
+
+---
+
+```text
+perf(ced): share paged sparse packing across each TP8 index group
+
+Capture 5 groups rather than 20 layer graphs before the head. Refresh the local 128 rows on the replay stream; pack selected global rows once per group. Reject mismatched index/KV owners. Keep original HC and MoE math: TP-sharded variants failed extra output comparisons.
+
+001 TP8 vs 618dfb5, two paired suites (10 samples per B1 shape). CED medians 70.6-74.6 -> 59.5-63.5 ms, hit 8192+64 TTFT 313.4 -> 276.2 ms (encoder also varies). Exact IDs on 138 requests plus 25 long-suite requests including seed, 32808 tokens. B4/B8 768 token model steps 46.14/62.14 -> 45.58/62.07 ms; no decode claim. 30 chat checks passed.
+```
+
+---
+
+```text
+perf(hc): fuse FP32 gates and tiled 4x4 balancing on 128-row AscendC path
+
+Specialize 4 channels / eps 1e-6 / 20 iterations. Keep the original
+projection and row softmax. Transpose 8 tokens per AIV in UB; use
+strided adds in the same left-to-right order and divide in FP32.
+Retain generic implementation outside this shape. Update libhc hash.
+
+001 TP8 910B2: HC mix microbench median 296.445 -> 200.168 us. Seven
+lengths (31..32769), two slots across eight ranks: 2240 HC comparisons
+and final logits, main hidden and all 20 KV windows bit exact. Fresh
+hcbas vs hcfinal: 163 requests, 32808 generated IDs matched including
+B4/B8 steady decode; QA 30/30. Historical hit+2 completion at prefix
+4100 is not deterministic even on unmodified b9844e9.
+
+Cold 8K B1 medians ms encoder/CED/total 745.92/63.44/842.16 ->
+748.08/59.32/858.41. Hit+512 CED 59.39 -> 55.41. TTFT and overall
+throughput mixed; no end-to-end speedup or decode gain claimed.
+```
+
+---
+
+```text
+perf(prefill): fuse 128-row RMSNorm preserving 910B2 FP32 reduction order
+
+Dispatch BF16 matrices of width 5120/1280/512/128 with vector weights;
+keep generic fallback. Match eager mean fold, Sqrt then Div, FP32 scale
+and single final BF16 rounding. Update libhc digest.
+
+001 TP8 vs b59e75a (m128 under $WORKSPACE/kpi001): 96 diagnostic
+trials/width, 50 integration trials incl strides, 4480 real CED RMS calls
+bitwise equal; restored KV, hidden and logits exact for 7 lengths x 8.
+Graph us 71.49/66.69/65.68 -> 10.36/8.66/8.05 for first three widths.
+Cold 8192 CED 59.32 -> 54.63 ms, hit+512 55.41 -> 50.75 ms. End-to-end
+mixed, hit+2048 TTFT +7.83ms. 137/138 bench sequences identical, hit+2
+case 11 of prefix 4100 matched a known baseline variant (hc128/bas-rep).
+Steady 25/25 exact; strict B4 45.78 ms, B8 prequeued 63.19 ms; QA 30/30.
+```
+
+---
+
+```text
+perf(decode): balance TP8 Q6 attention on 48 AIVs for B4 through B8
+
+The old 80-lane grid had a partial second wave on 910B2. Cap the
+strided launch at 48 lanes and reuse each KV tile across four heads
+for B4/7/8 only. Keep B5/6 at G=2; preserve per-head reduction order.
+Rebuilt libdecode_attention.so via ops/decode/build.sh (dav-c220-vec).
+
+001 pd/qprod.py: 255 exact BF16 pairs across B4..8, SWA/CSA1/CSA2,
+random pages and inactive rows. CSA2 B4 372->223us, B8 611->435us.
+Joint with encoder patch vs 82a9913: strict host step B4 45.59->40.33ms
+(8 rows), prequeued B8 63.19->56.90ms (16); steady 25/25 + queued B8
+16/16 IDs identical. Excluded vector-softmax experiment (low-bit drift).
+```
+
+---
+
+```text
+perf(prefill): eliminate explicit FP32 staging on wide encoder RMSNorm
+
+Use BF16 input and FP32 gamma directly in npu_rms_norm for guarded
+4096/8192x5120. Keep narrow widths, 128 rows and generic paths intact.
+001 pd/long.py 48 bit-exact BF16 cases, two epsilons. Joint TP8 run
+pdrun{,2} vs rmsprod{,2}: cold 8K encoder median 740.63->720.05ms,
+9719.9->10159.4 tok/s, TTFT 855.7->819.7ms (n=10, one 975ms encoder
+outlier). Cold 2K flat. 137/138 sequences exact, hit+2 case 11 in
+second prefix matches existing hc128/bas-rep variant. QA 10/10.
+```
+
+---
+
+```text
+perf(decode): batch Q6 softmax handoffs and fill B1 vector lanes on 910B2
+
+Keep per-head scores and statistics, fence V/S once per phase per group
+and specialize complete tiles. B1 uses 48 independent heads, B3 shares
+KV across four heads. Preserve per-head reductions, masks and tail tiles.
+
+001 A/B vs 4ad9188: synchronized BF16 comparison B1..16, three page
+sizes, SWA/CSA1/CSA2, 20 positions bitwise equal. 8K+64, 768 generated:
+median model step B1 29.77->28.31 ms, queued B8 56.90->54.62 ms;
+full B4 repeat 39.68 ms. All steady IDs equal, QA 10/10. Mixed 137/138
+same (known 2-token append variability). Cold 2K/8K TTFT higher by
+35/17ms; mostly outside Encoder/CED, cause not isolated. See kpi001/single.
+```
+
+---
+
+```text
+perf(admission): enqueue Q6 seed receipts on one stream, fence once
+
+Use disjoint pinned CPU slices for up to 22 immutable receipts (1408 B
+per rank, B1 plan). Retain the FP32 finite check via NumPy on the same
+blocking host copy, with no intra-op pool for the reduction. No change
+to sample policy or device graph. Host delayed-read harness: 131 lengths;
+finite guard checked with NaN, Inf, subnormal and ordinary inputs.
+
+001 vs 18e7f05, cold series n=20 per length after warm-up: model time
+outside Encoder/CED 43.07->38.51 (2K), 44.19->40.16 ms (8K). A ~30ms
+bimodality remains, and mixed-run cold TTFT still trails 4ad9188. All 42
+cold outputs identical. Against 4ad9188: 138/138 mixed IDs and all steady
+IDs equal, strict B1/4/8 27.93/39.63/55.40 ms; QA 10/10. Free text diverges
+both across builds and within repeated greedy runs, not bit deterministic.
+See $WORKSPACE/kpi001/seed/{results,compared,verify.log}.
+```
+
+---
+
+```text
+perf(prefill): keep TP8 row ownership for ragged inputs and fuse W2 near 2K
+
+Ceil-shard HC/route gates with trimmed gather. Mirror parity ownership in
+Top512; only the TP packet uses capacity, never extend causal visibility.
+Bound device permutation cache to 32 shapes. Pipeline four real WO slices
+including the short last slice. Use half combine with internal BF16 rounding
+from 1024 rows rather than keeping the wide split temporary up to 2047.
+
+001 8x910B2 664436d -> v1 (cliff/r1, three per shape): median cold 2047
+TTFT 2592->507 ms; 64K hit +6401 enc 621->530 ms TTFT 803->710 ms.
++2047 hit TTFT 414->471 and aligned cold 8192 798->825; not universal.
+QA 10/10; 114 simulated layouts; IDs 194/195 including 69/69 standard,
+55/55 ragged; aligned 12288 cold diverged once. 82 extra cold lengths/runs.
+```
+
+---
+
+```text
+perf(prefill): pace mid-sized cached attention without draining each layer
+
+Keep the full chunk boundary to limit memory pressure. On TP8 910B2
+64K-hit series vs b14faef: +1025/+3072/+4096 median HTTP TTFT
+629/639/648 -> 456/463/542 ms; +2048 flat. All 73 IDs matched.
+Base 664436d vs final (two fresh starts, same inputs): cold 2047
+2592->476ms, hit +6401 803->738, but hit +2049 420->471 and cold
+8192 798->834. Strict Q6 model steps B1/4/8 28.31/39.51/54.85ms.
+IDs vs base 193/195 and 195/195; cold 12288 and 81920 each differed
+by one ID on first run. Extra sweep across final restarts 78/82 equal.
+QA 10/10 twice. Reports: kpi001/cliff/{r3,rr3,cross.log,i3}.
+```
+
+---
+
+```text
+perf(prefill): fold <=256 trailing encoder rows into last TP8 chunk
+
+Keep 8192 stride and account for replay in first chunk. Reserve and
+warm 8448 workspace, allow routing_v2 through that size and report
+actual chunks. On 910B2 8193 cold TTFT 1013->852ms, 8200 1038->839,
+64K+8192 942->825 vs 5298974 repeat3; boundary now cold 8449 and
+64K+8321. No decode gain. Matched 195/195 outputs and QA 10/10.
+pace/: 372480 layout cases, 21 NPU routing tests, 85 boundary runs,
+8448 stored and restored prefixes 8192/8320/8448.
+```
+
+---
+
+```text
+perf(decode): parallelize stable MoE grouping and vectorize HC balancing
+
+On TP8 Q6 with <=512 pairs, sort exact negative (expert*1024+index)
+keys, invert locally with a second sort and partition 384 expert bins
+across 48 AIVs. Keep large grouped and DS paths. Use BlockReduceSum
+and broadcast in HC scale gates, allow one wave for 48 rows and adjust
+combine geometry. Rebuilt libdecode_norm.so via ops/decode/build.sh.
+
+001 lanes/: 224 dispatch incl guards, 800 HC and 64 combine checks.
+B4/8 isolated replay dispatch 18.99/28.76 -> 5.58/7.77 us. TP8 two
+boots fold/refold vs lane1/lane2 steady B1/4/8 host ms median
+28.48/39.77/55.16 -> 28.28/39.24/54.92 (small vs boot variation).
+389/390 sequences match fold; 81920 divergence matches prior v3.
+QA 10/10 both boots. No prefill speedup; cold 9216 TTFT 1050->1101ms.
+```
+
+---
+
+```text
+perf(decode): batch attention reductions and softmax across Q6 heads
+
+On 910B2 stagger the UB slices by 128B and check tile capacity at
+compile time. Full multi-head tiles use two 128-repeat reductions
+then BlockReduceSum for 32 scores, preserving 64->8->1. Keep the
+partial path and issue one Exp across all live heads and rescale lanes.
+Rebuilt libdecode_attention.so; updated ops manifest.
+
+Rank0 op_summary on fcc7a79: B8 attention-only time 15.261 ms.
+Bitwise comparison: B1..16, ratios 0/1/2, 20 starts, 3 page sizes.
+Graph B8 ratio 2 random 8192: 393.3->342.8 us. TP8 two boots vs
+lane1/2, 128-step steady model medians B1/4/8 28.28/39.24/54.92 ->
+27.78/38.05/53.61 ms. Cold 8K 9983 TPS; 128K 13229, no prefill claim.
+QA 10/10 twice. 389/390 sequences match lane2, one 12288 synthetic
+variant matches v1/v3. Logs: kpi001/scope and cliff/tile{1,2}*.
+```
+
+---
+
+```text
+perf(serving): wake RPC streams asynchronously and fuse short HC gates
+
+Signal the single async reader under the queue mutex instead of dispatching
+one worker per stream next(). Keep the synchronous consumer API. Fill the
+CPU control header in one write, preserving inactive slots and Gloo format.
+Pad gate inputs only after projection for short NPU appends. Keep RMS and
+KV lengths unchanged. 768 bitwise gate checks, 16384 FIFO, cancel, duplicate
+ID and disconnect/reuse tests passed.
+
+001 tile1/2 vs gap1/2: 390/390 outputs vs tile2, QA 20/20.
+64K+8K 10691->10198 TPS but separate prev/now 10368->10614; B8 TTFT
+also mixed. Reboot A/B confirmed control 1.481->.426 and matched 30/30.
+See $WORKSPACE/kpi001/gap and cliff/gap{1,2}* for measurements.
+```

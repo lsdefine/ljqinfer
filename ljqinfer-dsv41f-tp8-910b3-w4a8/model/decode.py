@@ -380,11 +380,14 @@ class NativeDecode:
                 lo = main_hidden.shape[0]-count+offset
                 p.feature_rows[n].copy_(main_hidden[lo:lo+n])
                 receipt = [slot,base+offset,n,anchor,1,0,0,0]
-                p.checked_view[0] = receipt
-                p.checked.copy_(p.host_checked,non_blocking=True)
+                # Each H2D borrows a distinct pinned row until the final fence.
+                k = offset // 6
+                p.seed_view[k] = receipt
+                p.checked.copy_(p.seed_rows[k], non_blocking=True)
                 p.seed_graph.replay()
-                # The same pinned staging buffer is reused by the next chunk.
-                self.stream.synchronize()
+            # The next upload and feature copy follow the previous graph on
+            # this stream. Publish the receipt only after all writes retire.
+            self.stream.synchronize()
         self.draft_state[slot] = receipt
         self.state = 'idle'
 
@@ -604,6 +607,11 @@ class DecodeBatch:
         self.host_checked = torch.empty((b,8),dtype=ix,device='cpu',pin_memory=True)
         self.host_views = {k:t.numpy() for k,t in self.host.items()}
         self.checked_view = self.host_checked.numpy()
+        if b == 1:
+            # At most ceil(128/6) immutable Q6 receipts per admission.
+            staging = torch.empty(((128+5)//6, 8), dtype=ix, device='cpu', pin_memory=True)
+            self.seed_rows = staging.split(1)
+            self.seed_view = staging.numpy()
         self.uploads = tuple((t,self.host[k]) for k,t in (
             ('tokens',self.tokens),('meta',self.meta),('slots',self.slot_ids),
             ('start',self.start),('active',self.active),('temp',self.temp),
@@ -976,18 +984,18 @@ class TargetLayer:
             if ep_layer is None:
                 rows = alloc((pairs,5120),name='expert_rows')
                 hidden = alloc((pairs,576),torch.float16,name='expert_hidden')
-                activated = alloc((pairs,320 if batch >= 8 else 288),name='expert_activated')
+                activated = alloc((pairs,320 if batch >= 4 else 288),name='expert_activated')
                 down = alloc((pairs,5120),torch.float16,name='expert_down')
-                ends = alloc((384,),i64,name='expert_ends')
+                groups = alloc((384,),i64,name='expert_groups')
                 if prepare_routed_scale is None:
                     raise ValueError('target requires owner-shared encoded routed scales')
                 projections = []
                 for name,src,dst,kp in (('w13',rows,hidden,5120),('w2',activated,down,320)):
                     stem = prefix+'ffn.'+name
                     q = alloc((pairs,kp),torch.int8,name='expert_quantized_'+name)
-                    counts = alloc((384,),i64,name='expert_counts_'+name)
+                    counts = None if batch >= 4 else alloc((384,),i64,name='expert_counts_'+name)
                     projections.append(keep(W4A8GroupedMatmul(src,weight(stem+'.weight'),
-                        prepare_routed_scale(stem+'.scale'),weight(stem+'.hp_bias'),ends,dst,
+                        prepare_routed_scale(stem+'.scale'),weight(stem+'.hp_bias'),groups,dst,
                         quantized=q,counts=counts,
                         raw_quantized=alloc(tuple(src.shape),torch.int8,name='expert_raw_'+name),
                         token_scale=alloc((pairs,),fp,name='expert_token_scale_'+name))))
@@ -1098,10 +1106,11 @@ class TargetLayer:
                           shared_done=done)
             return
         first, second = self.routed
-        native(self.norm, 'dec_dispatch', (t['x'],t['ids'],t['probabilities'],first.storage[0],
+        native(self.norm, 'dec_dispatch_counts' if b >= 4 else 'dec_dispatch',
+               (t['x'],t['ids'],t['probabilities'],first.storage[0],
                t['sorted_probability'],t['inverse'],first.storage[3]), b)
         first(ws)
-        native(self.norm, 'dec_routed_act_padded' if b >= 8 else 'dec_routed_act', (first.storage[2],t['sorted_probability'],second.storage[0]), b)
+        native(self.norm, 'dec_routed_act_padded' if b >= 4 else 'dec_routed_act', (first.storage[2],t['sorted_probability'],second.storage[0]), b)
         second(ws)
         native(self.norm, 'dec_routed_combine', (second.storage[2],t['inverse'],t['out']), b)
         main.wait_event(done)

@@ -18,7 +18,7 @@ def run(t,start):
  w=torch.rand(t,32,device='npu',dtype=torch.float32)
  key=torch.randn(max(1,k),128,device='npu',dtype=torch.bfloat16)
  pos=torch.arange(start,start+t,device='npu');valid=torch.tensor([k],device='npu')
- ids=select(q,w,key,pos,valid,ratio=2,total_heads=32,parallel=Parallel(),workspace=None).cpu()
+ ids=select(q,w,key,pos,valid,ratio=2,total_heads=32,parallel=Parallel(),workspace=None,start=start,lengths={}).cpu()
  limits=((torch.arange(start,start+t)+1)//2).clamp(max=k)
  assert ids.shape==(t,512) and ids.dtype==torch.int64
  assert ((ids==-1)|((ids>=0)&(ids<limits[:,None]))).all()

@@ -35,15 +35,15 @@ class PrefillBlock:
         return r.collapse_norm(h, pre, self.w[self.p+'.'+name+'_norm.weight'], self.c['norm_eps'])
 
     def _prepare(self, h, pre, name):
-        if len(h) < 256 or (len(h) & 7) != 0 or h.device.type != 'npu':
+        if len(h) < 256 or h.device.type != 'npu':
             return self.hc[name](h, pre)
         comm = self.attention.parallel
         if comm.world != 8:
             return self.hc[name](h, pre)
-        rows, heads = len(h) // comm.world, h.shape[1]
-        a, b, c = self.mix(h.narrow(0, comm.rank * rows, rows), name)
+        heads = h.shape[1]
+        a, b, c = self.mix(r.tp_rows(h, comm), name)
         local = torch.cat((a, b, c.flatten(1)), dim=1)
-        full = comm.logits(local, out=local.new_empty((len(h), local.shape[1])))
+        full = comm.logits(local, out=local.new_empty((len(local) * comm.world, local.shape[1])))[:len(h)]
         a, b, c = full.split((heads, heads, heads*heads), dim=1)
         return self.norm(h, pre, name), a.contiguous(), b.contiguous(), c.reshape(len(h), heads, heads).contiguous()
 

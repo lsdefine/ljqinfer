@@ -12,6 +12,9 @@ int pre_hc_collapse_launch(void*,void*,void*,void*,uint32_t,uint32_t,uint32_t,ui
 int pre_hc_expand_launch(void*,void*,void*,void*,void*,void*,uint32_t,uint32_t,uint32_t,uint32_t);
 int pre_hc_cast_stats_launch(void*,void*,void*,void*,uint32_t,float);
 int pre_moe_finish_launch(void*,void*,void*,void*,uint32_t);
+int pre_hc_gate128_launch(void*,void*,void*,void*,void*,void*,void*,void*);
+int pre_rms128_launch(void*,void*,void*,void*,int,float);
+int pre_hc_balance128_launch(void*,void*,void*);
 int pre_hc_sinkhorn_launch(void*,void*,uint32_t,uint32_t,uint32_t,uint32_t);
 void routed_swiglu_launch(uint32_t,void*,uint8_t*,uint8_t*,uint8_t*,uint32_t);
 void routed_combine_launch(uint32_t,void*,uint8_t*,uint8_t*,uint8_t*,uint32_t);
@@ -33,6 +36,20 @@ void hc_shape(const Tensor& x) {
     TORCH_CHECK(x.dim()==3 && x.size(1)==4 && x.size(2)>0 && x.size(2)%2560==0,
                 "HC requires BF16[T,4,D], D divisible by 2560");
     TORCH_CHECK(x.size(0)<=UINT32_MAX,"HC row count overflow");
+}
+Tensor rms128(const Tensor& input,const Tensor& weight,double eps) {
+    check(input,at::kBFloat16,input); check(weight,at::kFloat,input);
+    TORCH_CHECK(input.dim()==2 && input.size(0)==128,"RMS128 expects a 128-row matrix");
+    auto d=input.size(1);
+    TORCH_CHECK((d==5120 || d==1280 || d==512 || d==128) &&
+                weight.dim()==1 && weight.size(0)==d,"RMS128 width mismatch");
+    c10::DeviceGuard guard(input.device());
+    auto x=input.contiguous(),w=weight.contiguous();
+    auto out=at::empty(x.sizes(),x.options());
+    launch("ljq_rms128",{x,w,out},[=](void* s){
+        return pre_rms128_launch(s,x.data_ptr(),w.data_ptr(),out.data_ptr(),int(d),float(eps));
+    });
+    return out;
 }
 Tensor collapse(const Tensor& input,const Tensor& pre) {
     hc_shape(input); check(pre,at::kFloat,input);
@@ -70,6 +87,32 @@ std::tuple<Tensor,Tensor> cast_stats(const Tensor& input,double eps) {
         return pre_hc_cast_stats_launch(s,x.data_ptr(),flat.data_ptr(),stats.data_ptr(),t,eps);
     });
     return {flat,stats};
+}
+std::tuple<Tensor,Tensor,Tensor> gates128(const Tensor& z,const Tensor& stats,
+                                         const Tensor& scale,const Tensor& bias) {
+    for(const auto& t : {z,stats,scale,bias}) check(t,at::kFloat,z);
+    TORCH_CHECK(z.sizes()==at::IntArrayRef({128,24}) && stats.sizes()==at::IntArrayRef({128,1}) &&
+                scale.sizes()==at::IntArrayRef({3}) && bias.sizes()==at::IntArrayRef({24}),
+                "HC128 requires projection[128,24], stats[128,1], scale[3], bias[24]");
+    c10::DeviceGuard guard(z.device());
+    auto x=z.contiguous(), r=stats.contiguous(), k=scale.contiguous(), b=bias.contiguous();
+    auto pre=at::empty({128,4},z.options()), post=at::empty_like(pre);
+    auto logits=at::empty({128,4,4},z.options());
+    launch("ljq_hc_gate128",{x,r,k,b,pre,post,logits},[=](void* s){
+        return pre_hc_gate128_launch(s,x.data_ptr(),r.data_ptr(),k.data_ptr(),b.data_ptr(),
+                                    pre.data_ptr(),post.data_ptr(),logits.data_ptr());
+    });
+    return {pre,post,logits};
+}
+Tensor balance128(const Tensor& probabilities) {
+    check(probabilities,at::kFloat,probabilities);
+    TORCH_CHECK(probabilities.sizes()==at::IntArrayRef({128,4,4}),"HC128 requires probabilities[128,4,4]");
+    c10::DeviceGuard guard(probabilities.device());
+    auto x=probabilities.contiguous(), out=at::empty_like(x);
+    launch("ljq_hc_balance128",{x,out},[=](void* s){
+        return pre_hc_balance128_launch(s,x.data_ptr(),out.data_ptr());
+    });
+    return out;
 }
 Tensor sinkhorn(const Tensor& input,int64_t iters) {
     check(input,at::kFloat,input);
@@ -129,9 +172,12 @@ Tensor routed_combine_typed(const Tensor& input,const Tensor& inverse) {
 }
 }
 TORCH_LIBRARY(ljq_prefill,m) {
+    m.def("rms128(Tensor input, Tensor weight, float eps) -> Tensor");
     m.def("hc_collapse(Tensor x, Tensor pre) -> Tensor");
     m.def("hc_expand(Tensor x, Tensor residual, Tensor post, Tensor comb) -> Tensor");
     m.def("hc_cast_stats(Tensor x, float eps) -> (Tensor, Tensor)");
+    m.def("hc_gates128(Tensor z, Tensor stats, Tensor scale, Tensor bias) -> (Tensor, Tensor, Tensor)");
+    m.def("hc_balance128(Tensor probabilities) -> Tensor");
     m.def("hc_sinkhorn(Tensor x, int iters) -> Tensor");
     m.def("routed_swiglu(Tensor x, Tensor probability) -> Tensor");
     m.def("routed_combine(Tensor x, Tensor inverse) -> Tensor");
@@ -139,7 +185,9 @@ TORCH_LIBRARY(ljq_prefill,m) {
     m.def("moe_finish(Tensor routed, Tensor shared) -> Tensor");
 }
 TORCH_LIBRARY_IMPL(ljq_prefill,PrivateUse1,m) {
+    m.impl("rms128",rms128);
     m.impl("hc_collapse",collapse); m.impl("hc_expand",expand);
+    m.impl("hc_gates128",gates128); m.impl("hc_balance128",balance128);
     m.impl("hc_cast_stats",cast_stats); m.impl("hc_sinkhorn",sinkhorn);
     m.impl("routed_swiglu",routed_swiglu); m.impl("routed_combine",routed_combine_typed<false>);
     m.impl("routed_combine_half",routed_combine_typed<true>);

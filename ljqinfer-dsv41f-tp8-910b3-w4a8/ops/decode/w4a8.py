@@ -30,6 +30,9 @@ def _overlaps(a, b):
 class W4A8GroupedMatmul:
     def __init__(self, x, weight, scale, bias, ends, out, *, quantized, counts,
                  raw_quantized, token_scale, projected=None):
+        # With counts=None the group input is already a histogram produced by
+        # dec_dispatch_counts. Only direct projections may skip preparation.
+        self.precounted = counts is None
         e, k, n = ends.numel(), x.shape[-1], out.shape[-1]
         m, kp = x.shape[0], (k+63)//64*64
         if out.dtype not in (torch.float16, torch.bfloat16):
@@ -48,9 +51,10 @@ class W4A8GroupedMatmul:
                  (ends, (e,), torch.int64),
                  (out, (m,n), out.dtype),
                  (quantized, (m,kp), torch.int8),
-                 (counts, (e,), torch.int64),
                  (raw_quantized, (m,k), torch.int8),
                  (token_scale, (m,), torch.float32))
+        if not self.precounted:
+            specs += ((counts, (e,), torch.int64),)
         if projected is not out:
             specs += ((projected, (m,n), torch.float16),)
         padded = e == 384 and m > 0 and (k,n) == (320,5120)
@@ -77,10 +81,15 @@ class W4A8GroupedMatmul:
         self._prepare.argtypes = [P]*5 + [C.c_int]*3
         self._prepare.restype = C.c_int
         self._prepare = queued(self._prepare, self._prepare.argtypes, check_status=True)
-        # TP8 main W13 (batch >= 8): no K padding; DynamicQuant rewrites the GMM input every replay.
-        direct = padded or (k == 5120 and e == 384 and m >= 288)
-        self._prepare_args = tuple(P(t.data_ptr()) for t in
-                                   (raw_quantized, quantized, ends, counts)) + (0 if direct else m,k,e)
+        # TP8 main W13 (batch >= 4): no K padding; DynamicQuant rewrites the GMM input every replay.
+        direct = padded or (k == 5120 and e == 384 and m >= 144)
+        if self.precounted:
+            if not direct:
+                raise ValueError('precomputed counts require direct quantization')
+            counts = ends
+        else:
+            self._prepare_args = tuple(P(t.data_ptr()) for t in
+                                       (raw_quantized, quantized, ends, counts)) + (0 if direct else m,k,e)
         self.handles, self.executors, self.steps = [], [], []
         self.workspace, self.closed, self.workspace_bytes = None, False, 0
         try:
@@ -164,9 +173,10 @@ class W4A8GroupedMatmul:
         stream = P(torch.npu.current_stream().npu_stream)
         self._launch(0, stream, workspace)
         # HP GMM may mutate scratch. Restore quantized input and its padding.
-        status = self._prepare(stream, *self._prepare_args)
-        if status:
-            raise RuntimeError(f'decode input preparation failed: {status}')
+        if not self.precounted:
+            status = self._prepare(stream, *self._prepare_args)
+            if status:
+                raise RuntimeError(f'decode input preparation failed: {status}')
         self._launch(1, stream, workspace)
         # Fixed at construction/capture: target consumers take FP16 directly;
         # draft consumers retain their existing BF16 rounding boundary.

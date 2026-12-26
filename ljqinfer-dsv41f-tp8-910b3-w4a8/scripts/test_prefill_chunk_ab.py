@@ -137,7 +137,7 @@ try:
                 copies = tuple(x.clone() for x in inputs)
                 kw = dict(ratio=2, total_heads=32, parallel=comm, workspace=scratch, topk=512)
                 old = lambda: reference.select(*inputs, **kw)
-                new = lambda: attention.select(*inputs, **kw)
+                new = lambda: attention.select(*inputs, start=max(0,8192-rows), lengths={}, **kw)
                 comm.record = True
                 before = old(); trace = comm.values
                 comm.values = []

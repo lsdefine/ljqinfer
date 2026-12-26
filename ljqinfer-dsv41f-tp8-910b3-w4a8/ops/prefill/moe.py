@@ -7,18 +7,17 @@ from ops.prefill.npu_routed import PackedRouted
 
 def _sharded_route(x, weight, bias, *, topk, temperature, scale, normalize, score, parallel):
     rows, world = len(x), parallel.world
-    share = rows // world
-    x_loc = x.narrow(0, parallel.rank * share, share)
+    x_loc = r.tp_rows(x, parallel)
     p_loc, ids_loc = r.route(
         x_loc, weight, bias,
         topk=topk, temperature=temperature, scale=scale,
         normalize=normalize, score=score)
-    p_full = p_loc.new_empty((world, share, topk))
-    parallel.logits(p_loc.contiguous(), out=p_full)
-    ids_i32 = ids_loc.to(torch.int32).contiguous()
-    ids_f32 = torch.empty((world, share, topk), device=x.device, dtype=torch.float32)
-    parallel.logits(ids_i32.view(torch.float32), out=ids_f32)
-    return p_full.reshape(rows, topk), ids_f32.view(torch.int32).reshape(rows, topk).long()
+    # One rank-major packet. Transport int32 IDs by bitcast, never by
+    # numerical conversion or reduction. The consumer wants token-major rows.
+    packed = torch.cat((p_loc, ids_loc.int().view(torch.float32)), dim=1)
+    full = parallel.logits(packed, out=packed.new_empty((len(packed) * world, 2 * topk)))[:rows]
+    prob, ids = full.split(topk, dim=1)
+    return prob.contiguous(), ids.contiguous().view(torch.int32).long()
 
 
 class PrefillMoE:
@@ -32,7 +31,7 @@ class PrefillMoE:
         act = r.swiglu(lin('s_w1', x), lin('s_w3', x), c['swiglu_limit'])
         shared = lin('s_w2', act).float()
         world = getattr(self.parallel, 'world', 1)
-        if world > 1 and len(x) >= 256 and len(x) % world == 0 and x.device.type == 'npu':
+        if world > 1 and len(x) >= 256 and x.device.type == 'npu':
             probabilities, ids = _sharded_route(
                 x, w[p+'.gate.weight'], w[p+'.gate.bias'],
                 topk=c['n_activated_experts'], temperature=c['gate_temp'],
